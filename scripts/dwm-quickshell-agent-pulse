@@ -1,0 +1,1725 @@
+#!/usr/bin/env python3
+"""Agent Pulse helper: reads Claude Code and Codex local files and prints JSON.
+
+    dwm-quickshell-agent-pulse <provider> <command> [args]
+
+Providers: claude, codex. Commands (each prints one JSON document, exit 0):
+  sessions            live sessions with model, tokens, cost, context, activity
+  watch [ms]          stream sessions (and jobs) as JSON lines when they change
+  scan                token/cost stats (today, 7 days, projects, models) + history
+  usage [--force]     plan limits (Claude: OAuth usage endpoint, cached and
+                      rate-limit aware; Codex: the rate limits Codex records)
+  status              the provider's public status page summary (cached)
+  inventory           plugins, personal skills and MCP servers (read-only)
+  jobs [days]         Claude background jobs (Codex: always empty)
+  version             installed CLI version and the latest npm release
+  health              sign-in state and MCP servers that need sign-in
+
+Provider-independent commands:
+  agent-pulse focus <pid>...           raise the first X11 window owned by a pid
+  agent-pulse play <kind> <sound> <volume>
+                                       play an alert tone with pw-play
+
+Everything is read-only with respect to Claude Code and Codex. The helper
+writes only its own cache in ${XDG_CACHE_HOME:-~/.cache}/agent-pulse/. It never
+refreshes or rewrites an OAuth token: the CLIs own those files.
+
+Based on Claude Pulse by iammhador (MIT); see
+config/quickshell/agentpulse/NOTICE.
+"""
+
+from __future__ import annotations
+
+import base64
+import fcntl
+import glob
+import json
+import math
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+import wave
+from datetime import datetime, timedelta
+
+HOME = os.path.expanduser("~")
+CACHE_ROOT = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"), "agent-pulse")
+STATS_DAYS = 30
+ACT_KEEP = 120
+UA = "agent-pulse/1.0"
+WINDOW_SECONDS = {"session": 5 * 3600, "weekly": 7 * 86400}
+HISTORY_KEEP = 8 * 86400
+HISTORY_GAP = 60
+HISTORY_LOOKBACK = {"session": 2 * 3600, "weekly": 24 * 3600}
+SYSTEM_PREFIXES = ("/usr/", "/bin/", "/sbin/", "/opt/")
+
+
+# ---------------------------------------------------------------- utils
+
+def out(obj) -> None:
+    sys.stdout.write(json.dumps(obj, separators=(",", ":")))
+    sys.stdout.write("\n")
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, obj) -> None:
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(obj, f, separators=(",", ":"))
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+
+
+def iso_to_epoch(ts) -> float:
+    if not ts:
+        return 0.0
+    if isinstance(ts, (int, float)):
+        return ts / 1000.0 if ts > 1e11 else float(ts)
+    try:
+        return datetime.fromisoformat(str(ts).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+_day_cache: dict = {}
+
+
+def local_day(ts: str) -> str:
+    key = ts[:13]  # same hour -> same local day
+    d = _day_cache.get(key)
+    if d is None:
+        e = iso_to_epoch(ts)
+        d = datetime.fromtimestamp(e).strftime("%Y-%m-%d") if e else ""
+        _day_cache[key] = d
+    return d
+
+
+def clip(s, n=240) -> str:
+    s = re.sub(r"\s+", " ", str(s or "")).strip()
+    return s if len(s) <= n else s[: n - 1] + "\u2026"
+
+
+def pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def proc_stat(pid: int) -> list:
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
+            data = f.read()
+        return data[data.rindex(")") + 2:].split()
+    except (OSError, ValueError):
+        return []
+
+
+def parent_pid(pid: int) -> int:
+    st = proc_stat(pid)
+    try:
+        return int(st[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def pid_chain(pid: int, depth: int = 16) -> list:
+    chain = []
+    while pid > 1 and depth > 0 and pid not in chain:
+        chain.append(pid)
+        pid = parent_pid(pid)
+        depth -= 1
+    return chain
+
+
+_boot_time = None
+
+
+def proc_start(pid: int) -> float:
+    """Process start time as a Unix timestamp (0 when unknown)."""
+    global _boot_time
+    if _boot_time is None:
+        _boot_time = 0.0
+        try:
+            with open("/proc/stat", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("btime "):
+                        _boot_time = float(line.split()[1])
+                        break
+        except (OSError, ValueError):
+            pass
+    st = proc_stat(pid)
+    try:
+        return _boot_time + int(st[19]) / os.sysconf("SC_CLK_TCK")
+    except (IndexError, ValueError, OSError):
+        return 0.0
+
+
+def project_name(cwd: str) -> str:
+    cwd = (cwd or "").rstrip("/")
+    if not cwd:
+        return "?"
+    if cwd == HOME:
+        return "~"
+    return os.path.basename(cwd)
+
+
+def version_newer(a: str, b: str) -> bool:
+    """True when version a is newer than b (dotted numbers)."""
+    def nums(v):
+        return [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+    return nums(a) > nums(b)
+
+
+def http_json(url, headers=None, timeout=10):
+    req = urllib.request.Request(url, headers={"User-Agent": UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as f:
+        if int(f.headers.get("Content-Length") or 0) > 4 * 1024 * 1024:
+            raise ValueError("response too large")
+        return json.loads(f.read(4 * 1024 * 1024))
+
+
+def tok_total(t):
+    return t[0] + t[1] + t[2] + t[3] + t[4]
+
+
+def spark(acts, now, minutes=30):
+    """Output tokens per minute for the last `minutes` minutes, oldest first."""
+    buckets = [0] * minutes
+    start = now - minutes * 60
+    for ts, n in acts:
+        if ts >= start:
+            i = min(minutes - 1, int((ts - start) // 60))
+            buckets[i] += n
+    return buckets
+
+
+def frontmatter(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            text = f.read(8192)
+    except OSError:
+        return {}
+    m = re.match(r"---\s*\n(.*?)\n---", text, re.S)
+    if not m:
+        return {}
+    meta, key = {}, None
+    for line in m.group(1).splitlines():
+        mm = re.match(r"([A-Za-z_-]+):\s*(.*)", line)
+        if mm:
+            key = mm.group(1)
+            val = mm.group(2).strip()
+            meta[key] = "" if val in (">", "|", ">-", "|-") else val.strip("\"'")
+        elif key and line.startswith((" ", "\t")):
+            meta[key] = (meta[key] + " " + line.strip()).strip()
+    return meta
+
+
+def skills_in(root):
+    skills = []
+    for p in sorted(glob.glob(os.path.join(root, "*", "SKILL.md"))):
+        meta = frontmatter(p)
+        skills.append({"name": meta.get("name") or os.path.basename(os.path.dirname(p)),
+                       "description": clip(meta.get("description"), 160)})
+    return skills
+
+
+def install_kind(binary: str) -> str:
+    """'system' for a package-managed CLI (update with the system), else 'user'."""
+    path = shutil.which(binary) or ""
+    real = os.path.realpath(path) if path else ""
+    return "system" if real.startswith(SYSTEM_PREFIXES) else "user"
+
+
+# ---------------------------------------------------------------- scan cache
+
+class ScanCache:
+    """Locked, shared cache of per-file scan state, one per provider."""
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.dir = provider.cache
+        os.makedirs(self.dir, mode=0o700, exist_ok=True)
+        self.path = os.path.join(self.dir, "scan.json")
+        self.lock = open(os.path.join(self.dir, "scan.lock"), "w")
+        fcntl.flock(self.lock, fcntl.LOCK_EX)
+        data = read_json(self.path, {}) or {}
+        if data.get("v") != provider.scan_version:
+            data = {"v": provider.scan_version, "files": {}}
+        self.data = data
+        self.files = data["files"]
+        self.dirty = False
+
+    def get(self, path, cutoff_day=""):
+        st = self.files.get(path) or self.provider.new_state()
+        before = (st.get("off"), st.get("ino"))
+        st = self.provider.scan_file(path, st, cutoff_day)
+        if (st.get("off"), st.get("ino")) != before:
+            self.dirty = True
+        self.files[path] = st
+        return st
+
+    def close(self):
+        if self.dirty:
+            write_json(self.path, self.data)
+        fcntl.flock(self.lock, fcntl.LOCK_UN)
+        self.lock.close()
+
+
+def read_new_lines(path: str, st: dict, fresh):
+    """Yield the complete new lines of an append-only JSONL file and advance st."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return st, []
+    if st.get("ino") != s.st_ino or s.st_size < st.get("off", 0):
+        st = fresh()
+    st["ino"] = s.st_ino
+    if s.st_size == st["off"]:
+        return st, []
+    try:
+        f = open(path, "rb")
+    except OSError:
+        return st, []
+    with f:
+        f.seek(st["off"])
+        data = f.read()
+    end = data.rfind(b"\n")
+    if end < 0:
+        return st, []
+    st["off"] += end + 1
+    st["mt"] = s.st_mtime
+    return st, data[: end + 1].splitlines()
+
+
+def sum_days(st, price_fn):
+    """Totals across days: (tokens[6] per model dict, cost)."""
+    per = {}
+    for models in st.get("days", {}).values():
+        for model, t in models.items():
+            acc = per.setdefault(model, [0, 0, 0, 0, 0, 0])
+            for k in range(6):
+                acc[k] += t[k]
+    cost = sum(price_fn(m, t) for m, t in per.items())
+    return per, cost
+
+
+def add_bucket(st, ts, model, tk, cutoff_day):
+    day = local_day(ts) if ts else ""
+    if not day or (cutoff_day and day < cutoff_day):
+        return
+    bucket = st["days"].setdefault(day, {}).setdefault(model, [0, 0, 0, 0, 0, 0])
+    for k in range(5):
+        bucket[k] += tk[k]
+    bucket[5] += 1
+
+
+def add_activity(st, ts, n):
+    if not ts:
+        return
+    act = st.setdefault("act", [])
+    act.append([round(iso_to_epoch(ts)), n])
+    if len(act) > ACT_KEEP:
+        del act[: len(act) - ACT_KEEP]
+
+
+def build_scan(provider, paths, extra_recent=None):
+    """Stats over the last STATS_DAYS days plus the recent-session list."""
+    today = datetime.now().date()
+    cutoff = (today - timedelta(days=STATS_DAYS - 1)).isoformat()
+    week = (today - timedelta(days=6)).isoformat()
+    since = time.time() - STATS_DAYS * 86400
+    cache = ScanCache(provider)
+    days, models, projects, recent = {}, {}, {}, []
+    try:
+        live = set()
+        for p, sub in paths:
+            try:
+                if os.stat(p).st_mtime < since:
+                    continue
+            except OSError:
+                continue
+            live.add(p)
+            st = cache.get(p, cutoff)
+            sub = sub or bool(st.get("sub"))
+            cwd = st.get("cwd") or ""
+            for day, per in st.get("days", {}).items():
+                if day < cutoff:
+                    continue
+                for model, t in per.items():
+                    c = provider.cost_of(model, t)
+                    dd = days.setdefault(day, [0, 0.0])
+                    dd[0] += tok_total(t)
+                    dd[1] += c
+                    if day >= week:
+                        pretty = provider.pretty_model(model)
+                        mm = models.setdefault(pretty, [0, 0.0, 0])
+                        mm[0] += tok_total(t)
+                        mm[1] += c
+                        mm[2] += t[5]
+                        pp = projects.setdefault(cwd, {"cwd": cwd, "project": project_name(cwd), "tokens": 0,
+                                                       "cost": 0.0, "sessions": set(), "models": {}, "subTokens": 0})
+                        pp["tokens"] += tok_total(t)
+                        pp["cost"] += c
+                        pp["models"][pretty] = pp["models"].get(pretty, 0) + tok_total(t)
+                        if sub:
+                            pp["subTokens"] += tok_total(t)
+                        elif st.get("sid"):
+                            pp["sessions"].add(st["sid"])
+            if not sub and st.get("sid") and st.get("last"):
+                per, cost = sum_days(st, provider.cost_of)
+                if not per:
+                    continue  # opened and closed without a reply
+                recent.append({
+                    "sessionId": st["sid"], "cwd": cwd, "project": project_name(cwd),
+                    "title": provider.title_for(st), "prompt": st.get("prompt") or "",
+                    "model": provider.pretty_model(st.get("model")), "branch": st.get("branch") or "",
+                    "last": iso_to_epoch(st["last"]), "first": iso_to_epoch(st.get("first")),
+                    "tokens": sum(tok_total(t) for t in per.values()), "cost": round(cost, 4),
+                })
+        # Forget files that aged out, so the cache does not grow forever.
+        for p in list(cache.files):
+            if p not in live and not os.path.exists(p):
+                del cache.files[p]
+                cache.dirty = True
+    finally:
+        cache.close()
+
+    chart = []
+    for i in range(6, -1, -1):
+        d = (today - timedelta(days=i)).isoformat()
+        tk, c = days.get(d, [0, 0.0])
+        chart.append({"day": d, "label": (today - timedelta(days=i)).strftime("%a"), "tokens": tk, "cost": round(c, 2)})
+    t_today = days.get(today.isoformat(), [0, 0.0])
+    t_week = [sum(c["tokens"] for c in chart), sum(c["cost"] for c in chart)]
+    t_month = [sum(v[0] for v in days.values()), sum(v[1] for v in days.values())]
+    proj = []
+    for p in projects.values():
+        top = sorted(p["models"].items(), key=lambda kv: -kv[1])
+        proj.append({"cwd": p["cwd"], "project": p["project"], "tokens": p["tokens"], "cost": round(p["cost"], 2),
+                     "sessions": len(p["sessions"]), "models": [m for m, _ in top[:3]], "subTokens": p["subTokens"]})
+    proj.sort(key=lambda r: (-r["cost"], -r["tokens"]))
+    mods = [{"model": m, "tokens": v[0], "cost": round(v[1], 2), "messages": v[2]} for m, v in models.items()]
+    mods.sort(key=lambda r: (-r["cost"], -r["tokens"]))
+    recent.sort(key=lambda r: -r["last"])
+    folders, seen = [], set()
+    for r in recent:
+        if r["cwd"] and r["cwd"] not in seen and os.path.isdir(r["cwd"]):
+            seen.add(r["cwd"])
+            folders.append({"cwd": r["cwd"], "project": r["project"], "last": r["last"]})
+    out({
+        "ok": True, "now": time.time(), "costs": provider.has_costs,
+        "today": {"tokens": t_today[0], "cost": round(t_today[1], 2)},
+        "week": {"tokens": t_week[0], "cost": round(t_week[1], 2)},
+        "month": {"tokens": t_month[0], "cost": round(t_month[1], 2), "days": STATS_DAYS},
+        "chart": chart, "projects": proj[:12], "models": mods,
+        "recent": recent[:150], "folders": folders[:20],
+    })
+
+
+# ---------------------------------------------------------------- usage history (forecast)
+
+def record_history(cache_dir: str, now: float, windows: list) -> None:
+    """Keep one reading per fetch, for the forecast. Only percentages and times."""
+    path = os.path.join(cache_dir, "usage-history.json")
+    hist = read_json(path, []) or []
+    if not isinstance(hist, list):
+        hist = []
+    if hist and now - (hist[-1].get("t") or 0) < HISTORY_GAP:
+        return
+    hist = [h for h in hist if isinstance(h, dict) and now - (h.get("t") or 0) < HISTORY_KEEP]
+    hist.append({"t": now, "w": {w["id"]: w["pct"] for w in windows}})
+    write_json(path, hist)
+
+
+def history_for(cache_dir: str, now: float, windows: list) -> dict:
+    """Recent [time, pct] readings for each window, within its current period."""
+    hist = read_json(os.path.join(cache_dir, "usage-history.json"), []) or []
+    if not isinstance(hist, list):
+        return {}
+    res = {}
+    for w in windows:
+        start = max((w.get("resetsAt") or 0) - (w.get("windowSec") or 0),
+                    now - HISTORY_LOOKBACK.get(w.get("group"), 24 * 3600))
+        pts = [[h["t"], h["w"][w["id"]]] for h in hist
+               if isinstance(h, dict) and (h.get("t") or 0) >= start and w["id"] in (h.get("w") or {})]
+        if pts:
+            res[w["id"]] = pts
+    return res
+
+
+def status_page(cache_dir: str, url: str, home_url: str):
+    path = os.path.join(cache_dir, "status.json")
+    cached = read_json(path, {}) or {}
+    now = time.time()
+    if now - cached.get("at", 0) < 270 and "result" in cached:
+        return out(cached["result"])
+    try:
+        raw = http_json(url)
+        st = raw.get("status") or {}
+        incidents = [{"name": clip(i.get("name"), 120), "status": i.get("status"), "impact": i.get("impact"),
+                      "url": i.get("shortlink") or home_url}
+                     for i in raw.get("incidents") or []]
+        degraded = [c.get("name") for c in raw.get("components") or []
+                    if c.get("status") not in (None, "operational") and not c.get("group")]
+        result = {"ok": True, "indicator": st.get("indicator") or "none", "description": st.get("description") or "",
+                  "incidents": incidents[:5], "degraded": degraded[:8], "url": home_url, "at": now}
+        write_json(path, {"at": now, "result": result})
+        out(result)
+    except (OSError, ValueError):
+        res = cached.get("result") or {"ok": False, "indicator": "unknown", "description": "", "incidents": [],
+                                       "degraded": [], "url": home_url}
+        out({**res, "ok": False})
+
+
+def cli_version(cache_dir: str, binary: str, npm_name: str):
+    path = os.path.join(cache_dir, "version.json")
+    cached = read_json(path, {}) or {}
+    now = time.time()
+    if now - cached.get("at", 0) < 6 * 3600 and cached.get("result", {}).get("local"):
+        return out(cached["result"])
+    local = ""
+    try:
+        res = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=10)
+        m = re.search(r"\d+\.\d+\.\d+", res.stdout or "")
+        local = m.group(0) if m else ""
+    except (OSError, ValueError, subprocess.SubprocessError):
+        local = ""
+    latest = ""
+    try:
+        latest = str(http_json(f"https://registry.npmjs.org/{npm_name}/latest").get("version") or "")
+    except (OSError, ValueError):
+        latest = cached.get("result", {}).get("latest", "")
+    result = {"ok": bool(local), "local": local, "latest": latest, "install": install_kind(binary),
+              "update": bool(local and latest and version_newer(latest, local)), "at": now}
+    if local:
+        write_json(path, {"at": now, "result": result})
+    out(result)
+
+
+# ================================================================ CLAUDE
+
+class Claude:
+    name = "claude"
+    binary = "claude"
+    npm = "@anthropic-ai/claude-code"
+    scan_version = 5
+    has_costs = True
+
+    # USD per million tokens: input, output, cache read. Cache writes use the
+    # standard multipliers (5 minutes 1.25x input, 1 hour 2x input). These are
+    # API list prices, so a subscription "cost" is an API-equivalent estimate.
+    PRICES = [
+        ("claude-fable-5-2", 8.0, 40.0, 0.20),
+        ("claude-mythos-5-2", 8.0, 40.0, 0.20),
+        ("claude-fable-5-1", 10.0, 50.0, 1.00),
+        ("claude-mythos-5-1", 10.0, 50.0, 1.00),
+        ("claude-fable-5", 10.0, 50.0, 1.00),
+        ("claude-mythos", 10.0, 50.0, 1.00),
+        ("claude-opus-5-5", 4.0, 20.0, 0.20),
+        ("claude-opus-5", 5.0, 25.0, 0.50),
+        ("claude-opus-4", 5.0, 25.0, 0.50),
+        ("claude-sonnet-5-5", 2.0, 10.0, 0.10),
+        ("claude-sonnet-5", 2.0, 10.0, 0.20),
+        ("claude-sonnet-4", 3.0, 15.0, 0.30),
+        ("claude-haiku-5-5", 0.10, 0.50, 0.01),
+        ("claude-haiku-4", 1.0, 5.0, 0.10),
+        ("claude-haiku", 1.0, 5.0, 0.10),
+    ]
+
+    def __init__(self):
+        self.root = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(HOME, ".claude")
+        self.sessions_dir = os.path.join(self.root, "sessions")
+        self.projects_dir = os.path.join(self.root, "projects")
+        self.cache = os.path.join(CACHE_ROOT, "claude")
+
+    # ---- prices and names
+    def price_for(self, model):
+        m = (model or "").lower()
+        for prefix, i, o, r in self.PRICES:
+            if m.startswith(prefix):
+                return i, o, r
+        return None
+
+    def cost_of(self, model, t) -> float:
+        """t = [input, output, cache_write_5m, cache_write_1h, cache_read, messages]."""
+        p = self.price_for(model)
+        if not p:
+            return 0.0
+        i, o, r = p
+        return (t[0] * i + t[1] * o + t[2] * i * 1.25 + t[3] * i * 2.0 + t[4] * r) / 1e6
+
+    @staticmethod
+    def pretty_model(model):
+        m = re.match(r"claude-([a-z]+)-(\d+)(?:-(\d+))?", model or "")
+        if not m:
+            return model or ""
+        name = m.group(1).capitalize()
+        ver = m.group(2) + ("." + m.group(3) if m.group(3) and len(m.group(3)) <= 2 else "")
+        return f"{name} {ver}"
+
+    @staticmethod
+    def title_for(st):
+        return st.get("title") or ""
+
+    # ---- transcripts
+    @staticmethod
+    def new_state():
+        return {
+            "off": 0, "ino": 0, "mt": 0, "cwd": "", "sid": "", "title": "", "prompt": "",
+            "model": "", "branch": "", "ctx": 0, "agents": 0, "last": "", "first": "",
+            "lastmid": "", "days": {}, "act": [], "tool": None, "pending": None, "mode": "",
+        }
+
+    @staticmethod
+    def tool_detail(name: str, inp) -> str:
+        """A short, human description of a tool call."""
+        inp = inp if isinstance(inp, dict) else {}
+        n = name or ""
+        if n == "Bash":
+            cmd = str(inp.get("command") or "")
+            # "cd <dir> && real command": the directory is noise here.
+            cmd = re.sub(r"^\s*cd\s+(\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*", "", cmd)
+            return clip(cmd, 90)
+        if n in ("Edit", "Write", "Read", "NotebookEdit", "MultiEdit"):
+            return os.path.basename(str(inp.get("file_path") or inp.get("notebook_path") or ""))
+        if n in ("Grep", "Glob"):
+            return clip(inp.get("pattern"), 60)
+        if n == "WebFetch":
+            m = re.match(r"https?://([^/]+)", str(inp.get("url") or ""))
+            return m.group(1) if m else ""
+        if n == "WebSearch":
+            return clip(inp.get("query"), 60)
+        if n in ("Agent", "Task"):
+            return clip(inp.get("description"), 60)
+        if n == "Skill":
+            return str(inp.get("skill") or inp.get("name") or "")
+        if n == "AskUserQuestion":
+            qs = inp.get("questions") or []
+            return clip(qs[0].get("question") if qs and isinstance(qs[0], dict) else "", 90)
+        if n == "ExitPlanMode":
+            return "plan ready"
+        if n.startswith("mcp__"):
+            parts = n.split("__")
+            return (parts[1] + ": " + "__".join(parts[2:])) if len(parts) > 2 else n
+        return ""
+
+    @staticmethod
+    def tokens_of(usage: dict):
+        cc = usage.get("cache_creation") or {}
+        w1h = int(cc.get("ephemeral_1h_input_tokens") or 0)
+        w5 = int(cc.get("ephemeral_5m_input_tokens") or 0)
+        total_w = int(usage.get("cache_creation_input_tokens") or 0)
+        if w1h + w5 == 0:
+            w5 = total_w
+        return [int(usage.get("input_tokens") or 0), int(usage.get("output_tokens") or 0),
+                w5, w1h, int(usage.get("cache_read_input_tokens") or 0)]
+
+    def scan_file(self, path: str, st: dict, cutoff_day: str = "") -> dict:
+        st, lines = read_new_lines(path, st, self.new_state)
+        for raw in lines:
+            if not raw:
+                continue
+            # Cheap pre-filter: most bytes are tool output we do not need.
+            head = raw[:400].replace(b'": "', b'":"')
+            if (b'"type":"assistant"' not in head and b'"assistant"' not in raw[:2000]
+                    and b'"ai-title"' not in head and b'"last-prompt"' not in head and b'"type":"user"' not in head
+                    and b'"permission-mode"' not in head):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            t = o.get("type")
+            if o.get("cwd") and not st["cwd"]:
+                st["cwd"] = o["cwd"]
+            if o.get("sessionId") and not st["sid"]:
+                st["sid"] = o["sessionId"]
+            ts = o.get("timestamp") or ""
+            if ts:
+                if not st["first"]:
+                    st["first"] = ts
+                st["last"] = ts
+            if o.get("permissionMode"):
+                st["mode"] = o["permissionMode"]
+            if t == "ai-title":
+                st["title"] = clip(o.get("aiTitle"), 120) or st["title"]
+            elif t == "last-prompt":
+                st["prompt"] = clip(o.get("lastPrompt")) or st["prompt"]
+            elif t == "user" and not o.get("isMeta") and not o.get("isSidechain"):
+                c0 = (o.get("message") or {}).get("content")
+                if isinstance(c0, list) and st.get("pending"):
+                    for item in c0:
+                        if (isinstance(item, dict) and item.get("type") == "tool_result"
+                                and item.get("tool_use_id") == st["pending"].get("id")):
+                            st["pending"] = None
+                            break
+                if o.get("gitBranch"):
+                    st["branch"] = "" if o["gitBranch"] == "HEAD" else o["gitBranch"]
+                if isinstance(c0, str) and c0 and not c0.startswith("<"):
+                    st["prompt"] = clip(c0)
+            elif t == "assistant":
+                msg = o.get("message") or {}
+                model = msg.get("model") or ""
+                if model and model != "<synthetic>":
+                    st["model"] = model
+                for c in msg.get("content") or []:
+                    if isinstance(c, dict) and c.get("type") == "tool_use":
+                        if c.get("name") in ("Agent", "Task"):
+                            st["agents"] += 1
+                        call = {"id": c.get("id") or "", "tool": c.get("name") or "",
+                                "detail": self.tool_detail(c.get("name"), c.get("input")),
+                                "ts": round(iso_to_epoch(ts)) if ts else 0}
+                        st["tool"] = call
+                        st["pending"] = call
+                usage = msg.get("usage")
+                mid = msg.get("id") or o.get("requestId") or ""
+                if not usage or not model or model == "<synthetic>" or (mid and mid == st["lastmid"]):
+                    continue
+                st["lastmid"] = mid
+                tk = self.tokens_of(usage)
+                st["ctx"] = tk[0] + tk[2] + tk[3] + tk[4]
+                add_activity(st, ts, tk[1])
+                add_bucket(st, ts, model, tk, cutoff_day)
+        return st
+
+    # ---- sessions
+    def subagent_info(self, cache, project_dir: str, sid: str):
+        d = os.path.join(project_dir, sid, "subagents")
+        running, done, tokens, cost, active, acts = 0, 0, 0, 0.0, [], []
+        for meta_path in glob.glob(os.path.join(d, "*.meta.json")):
+            meta = read_json(meta_path, {}) or {}
+            jl = meta_path[: -len(".meta.json")] + ".jsonl"
+            if meta.get("finished"):
+                done += 1
+            else:
+                # A crashed run never writes "finished"; treat 10 quiet minutes as done.
+                try:
+                    quiet = time.time() - os.stat(jl).st_mtime
+                except OSError:
+                    quiet = 1e9
+                if quiet < 600:
+                    running += 1
+                    active.append({"type": meta.get("agentType") or "agent", "desc": clip(meta.get("description"), 80)})
+                else:
+                    done += 1
+            if os.path.exists(jl):
+                st = cache.get(jl)
+                per, c = sum_days(st, self.cost_of)
+                tokens += sum(tok_total(t) for t in per.values())
+                cost += c
+                acts.extend(st.get("act") or [])
+        return {"running": running, "done": done, "tokens": tokens, "cost": round(cost, 4), "active": active[:6]}, acts
+
+    def find_transcript(self, sid: str, cwd: str):
+        if not sid:
+            return None, None
+        slug = re.sub(r"[^A-Za-z0-9]", "-", cwd or "")
+        direct = os.path.join(self.projects_dir, slug, sid + ".jsonl")
+        if os.path.exists(direct):
+            return direct, os.path.join(self.projects_dir, slug)
+        for p in glob.glob(os.path.join(self.projects_dir, "*", sid + ".jsonl")):
+            return p, os.path.dirname(p)
+        return None, None
+
+    def sessions_doc(self):
+        rows = []
+        cache = ScanCache(self)
+        try:
+            for path in glob.glob(os.path.join(self.sessions_dir, "*.json")):
+                d = read_json(path)
+                if not isinstance(d, dict):
+                    continue
+                pid = int(d.get("pid") or 0)
+                if not pid_alive(pid):
+                    continue
+                sid = d.get("sessionId") or ""
+                cwd = d.get("cwd") or ""
+                status = str(d.get("status") or "")
+                row = {
+                    "key": str(pid), "pid": pid, "sessionId": sid, "cwd": cwd, "project": project_name(cwd),
+                    "name": d.get("name") or "", "kind": d.get("kind") or "",
+                    "status": "busy" if status == "busy" else "waiting", "rawStatus": status,
+                    "since": int(d.get("statusUpdatedAt") or d.get("updatedAt") or d.get("startedAt") or 0) / 1000,
+                    "startedAt": int(d.get("startedAt") or 0) / 1000,
+                    "version": d.get("version") or "",
+                    "chain": pid_chain(pid),
+                    "title": "", "prompt": "", "model": "", "modelName": "", "branch": "",
+                    "context": 0, "contextMax": 0, "tokens": 0, "cost": 0.0, "turns": 0, "agentCalls": 0,
+                    "models": [], "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
+                    "spark": [0] * 30, "rate": 0,
+                    "doing": None, "approval": None, "waitKind": "", "mode": "", "outdated": False,
+                }
+                tpath, pdir = self.find_transcript(sid, cwd)
+                if tpath:
+                    st = cache.get(tpath)
+                    per, cost = sum_days(st, self.cost_of)
+                    row.update({
+                        "title": st["title"], "prompt": st["prompt"], "model": st["model"],
+                        "modelName": self.pretty_model(st["model"]), "branch": st["branch"],
+                        "context": st["ctx"], "agentCalls": st["agents"],
+                        "tokens": sum(tok_total(t) for t in per.values()),
+                        "turns": sum(t[5] for t in per.values()),
+                        "cost": round(cost, 4),
+                        "models": sorted({self.pretty_model(m) for m in per}),
+                    })
+                    row["sub"], acts = self.subagent_info(cache, pdir, sid)
+                    now = time.time()
+                    row["spark"] = spark((st.get("act") or []) + acts, now)
+                    row["rate"] = round(sum(row["spark"][-5:]) / 5)
+                    row["mode"] = st.get("mode") or ""
+                    if row["status"] == "busy":
+                        row["doing"] = st.get("tool")
+                    else:
+                        # Claude Code sets status "waiting" while a permission, question
+                        # or plan dialog is on screen ("idle" = the turn is over). The
+                        # tool call itself reaches the transcript only after you answer,
+                        # so the status is the signal and the transcript adds detail.
+                        pend = st.get("pending")
+                        if status == "waiting" or pend:
+                            call = dict(pend) if pend else {"tool": "", "detail": ""}
+                            call["id"] = (call.get("id") or "") + "@" + str(int(d.get("statusUpdatedAt") or 0))
+                            row["approval"] = call
+                            row["waitKind"] = ({"AskUserQuestion": "question", "ExitPlanMode": "plan"}.get(call.get("tool"))
+                                               or ("approval" if call.get("tool") else ("plan" if row["mode"] == "plan" else "input")))
+                        else:
+                            row["waitKind"] = "idle"
+                rows.append(row)
+        finally:
+            cache.close()
+        installed = (read_json(os.path.join(self.cache, "version.json"), {}) or {}).get("result", {}).get("local", "")
+        for r in rows:
+            r["outdated"] = bool(installed and r["version"] and version_newer(installed, r["version"]))
+        rows.sort(key=lambda r: (r["status"] != "waiting", r["since"] if r["status"] == "waiting" else -r["since"]))
+        return {"ok": True, "now": time.time(), "sessions": rows}
+
+    def cmd_sessions(self):
+        out(self.sessions_doc())
+
+    # ---- jobs
+    def jobs_doc(self, days: int = 7):
+        since = time.time() - days * 86400
+        rows = []
+        for path in glob.glob(os.path.join(self.root, "jobs", "*", "state.json")):
+            d = read_json(path)
+            if not isinstance(d, dict):
+                continue
+            updated = iso_to_epoch(d.get("updatedAt"))
+            if updated < since:
+                continue
+            cwd = d.get("cwd") or ""
+            rows.append({
+                "id": os.path.basename(os.path.dirname(path)), "name": d.get("name") or d.get("daemonShort") or "job",
+                "state": str(d.get("state") or "unknown"), "detail": clip(d.get("detail"), 160), "needs": clip(d.get("needs"), 160),
+                "intent": clip(d.get("intent"), 160), "cwd": cwd, "project": project_name(cwd),
+                "tokens": int(d.get("tokens") or 0), "updatedAt": updated, "createdAt": iso_to_epoch(d.get("createdAt")),
+                "sessionId": d.get("resumeSessionId") or d.get("sessionId") or "",
+            })
+        rows.sort(key=lambda r: -r["updatedAt"])
+        return {"ok": True, "now": time.time(), "jobs": rows[:20]}
+
+    def cmd_jobs(self, days: int = 7):
+        out(self.jobs_doc(days))
+
+    def cmd_version(self):
+        cli_version(self.cache, self.binary, self.npm)
+
+    def credentials(self):
+        return (read_json(os.path.join(self.root, ".credentials.json"), {}) or {}).get("claudeAiOauth") or {}
+
+    def cmd_health(self):
+        creds = self.credentials()
+        auth = read_json(os.path.join(self.root, "mcp-needs-auth-cache.json"), {}) or {}
+        mcp = []
+        for key, v in auth.items():
+            parts = str(key).split(":")
+            mcp.append({"key": key, "name": parts[-1], "source": parts[1] if len(parts) > 2 else "user",
+                        "since": (v or {}).get("timestamp", 0) / 1000 if isinstance(v, dict) else 0})
+        out({
+            "ok": True, "now": time.time(), "signedIn": bool(creds.get("accessToken")),
+            "tokenExpiresAt": (creds.get("expiresAt") or 0) / 1000,
+            "refreshExpiresAt": (creds.get("refreshTokenExpiresAt") or 0) / 1000,
+            "plan": str(creds.get("subscriptionType") or ""), "mcpNeedsAuth": mcp,
+        })
+
+    def cmd_scan(self):
+        paths = [(p, False) for p in glob.glob(os.path.join(self.projects_dir, "*", "*.jsonl"))]
+        paths += [(p, True) for p in glob.glob(os.path.join(self.projects_dir, "*", "*", "subagents", "*.jsonl"))]
+        build_scan(self, paths)
+
+    # ---- usage
+    USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
+
+    @staticmethod
+    def normalise_usage(raw: dict) -> dict:
+        windows = []
+        for lim in raw.get("limits") or []:
+            kind = lim.get("kind") or ""
+            group = lim.get("group") or ("session" if "session" in kind else "weekly")
+            scope = ((lim.get("scope") or {}).get("model") or {}).get("display_name") or ""
+            if kind == "session":
+                label, wid = "Session", "session"
+            elif kind == "weekly_all":
+                label, wid = "Weekly", "weekly"
+            else:
+                label = ("Weekly \u00b7 " + scope) if scope else "Weekly \u00b7 " + kind.replace("_", " ")
+                wid = "model:" + (scope or kind)
+            windows.append({"id": wid, "label": label, "group": group, "pct": float(lim.get("percent") or 0),
+                            "resetsAt": iso_to_epoch(lim.get("resets_at")), "windowSec": WINDOW_SECONDS.get(group, 7 * 86400),
+                            "severity": lim.get("severity") or "", "active": bool(lim.get("is_active"))})
+        if not windows:
+            for key, wid, label, group in (("five_hour", "session", "Session", "session"),
+                                           ("seven_day", "weekly", "Weekly", "weekly"),
+                                           ("seven_day_opus", "model:Opus", "Weekly \u00b7 Opus", "weekly"),
+                                           ("seven_day_sonnet", "model:Sonnet", "Weekly \u00b7 Sonnet", "weekly")):
+                w = raw.get(key)
+                if isinstance(w, dict) and w.get("utilization") is not None:
+                    windows.append({"id": wid, "label": label, "group": group, "pct": float(w["utilization"]),
+                                    "resetsAt": iso_to_epoch(w.get("resets_at")), "windowSec": WINDOW_SECONDS[group],
+                                    "severity": "", "active": False})
+        breakdown = [{"key": r.get("key"), "label": r.get("display_name"), "pct": r.get("percent") or 0}
+                     for r in ((raw.get("seven_day_breakdown") or {}).get("rows") or [])]
+        spend = raw.get("spend") or {}
+        used = spend.get("used") or {}
+        extra = None
+        if spend.get("enabled"):
+            exp = 10 ** int(used.get("exponent") or 2)
+            lim = spend.get("limit") or {}
+            bal = spend.get("balance") or {}
+            extra = {"used": (used.get("amount_minor") or 0) / exp, "currency": used.get("currency") or "USD",
+                     "limit": (lim.get("amount_minor") / exp) if isinstance(lim, dict) and lim.get("amount_minor") is not None else None,
+                     "balance": (bal.get("amount_minor") / exp) if isinstance(bal, dict) and bal.get("amount_minor") is not None else None,
+                     "pct": spend.get("percent")}
+        return {"windows": windows, "breakdown": breakdown, "extra": extra}
+
+    def cmd_usage(self, force: bool):
+        path = os.path.join(self.cache, "usage.json")
+        cached = read_json(path, {}) or {}
+        now = time.time()
+        min_age = 60 if force else 240
+        creds = self.credentials()
+        plan = str(creds.get("subscriptionType") or "").capitalize()
+        result = dict(cached.get("result") or {"windows": [], "breakdown": [], "extra": None})
+        meta = {"plan": plan, "updatedAt": cached.get("at", 0), "stale": False, "error": "",
+                "retryAt": cached.get("retryAt", 0), "source": "api"}
+
+        def finish(error="", stale=False):
+            meta["error"] = error
+            meta["stale"] = stale or bool(error)
+            out({"ok": not error or bool(result.get("windows")), **result, **meta, "now": now,
+                 "history": history_for(self.cache, now, result.get("windows") or [])})
+
+        if now < cached.get("retryAt", 0):
+            return finish("rate limited", True)
+        if now - cached.get("at", 0) < min_age and result.get("windows"):
+            return finish()
+        token = creds.get("accessToken")
+        if not token:
+            return finish("not logged in: run claude")
+        if creds.get("expiresAt") and creds["expiresAt"] / 1000 < now:
+            return finish("token expired: open claude once to refresh it", True)
+        os.makedirs(self.cache, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.cache, "usage.lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            cached = read_json(path, {}) or {}
+            if now - cached.get("at", 0) < min_age and cached.get("result", {}).get("windows"):
+                result = cached["result"]
+                meta["updatedAt"] = cached["at"]
+                return finish()
+            try:
+                raw = http_json(self.USAGE_URL, {"Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20"})
+                result = self.normalise_usage(raw)
+                cached = {"at": now, "result": result, "retryAt": 0}
+                write_json(path, cached)
+                record_history(self.cache, now, result["windows"])
+                meta["updatedAt"] = now
+                meta["retryAt"] = 0
+                return finish()
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    try:
+                        wait = int(e.headers.get("Retry-After") or 600)
+                    except ValueError:
+                        wait = 600
+                    cached["retryAt"] = now + max(60, min(wait, 6 * 3600))
+                    write_json(path, cached)
+                    meta["retryAt"] = cached["retryAt"]
+                    return finish("rate limited", True)
+                if e.code in (401, 403):
+                    return finish("signed out: run claude to log in", True)
+                return finish(f"HTTP {e.code}", True)
+            except (OSError, ValueError) as e:
+                return finish("offline" if isinstance(e, urllib.error.URLError) else "bad response", True)
+
+    def cmd_status(self):
+        status_page(self.cache, "https://status.claude.com/api/v2/summary.json", "https://status.claude.com")
+
+    def cmd_inventory(self):
+        settings = read_json(os.path.join(self.root, "settings.json"), {}) or {}
+        enabled = settings.get("enabledPlugins") or {}
+        installed = (read_json(os.path.join(self.root, "plugins", "installed_plugins.json"), {}) or {}).get("plugins") or {}
+        plugins = []
+        for key, entries in installed.items():
+            e = entries[0] if entries else {}
+            ipath = e.get("installPath") or ""
+            manifest = read_json(os.path.join(ipath, ".claude-plugin", "plugin.json"), {}) or {}
+            listed = manifest.get("skills") if isinstance(manifest.get("skills"), list) else None
+            if listed:
+                skills = sorted(os.path.basename(str(x).rstrip("/")) for x in listed)
+            else:
+                skills = sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(ipath, "skills", "*", "SKILL.md")))
+            commands = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(ipath, "commands", "*.md")))
+            agents = sorted(os.path.splitext(os.path.basename(p))[0] for p in glob.glob(os.path.join(ipath, "agents", "*.md")))
+            mcp = read_json(os.path.join(ipath, ".mcp.json"), {}) or {}
+            mcp = list((mcp.get("mcpServers") or mcp).keys()) if isinstance(mcp, dict) else []
+            name, _, market = key.partition("@")
+            plugins.append({"name": name, "market": market, "version": str(e.get("version") or "")[:12],
+                            "enabled": enabled.get(key, True) is not False, "skills": skills, "commands": commands,
+                            "agents": agents, "mcp": mcp})
+        plugins.sort(key=lambda p: p["name"])
+        cfg = read_json(os.path.join(HOME, ".claude.json"), {}) or {}
+        mcp = [{"name": k, "scope": "user", "type": (v or {}).get("type") or ("stdio" if (v or {}).get("command") else "http")}
+               for k, v in (cfg.get("mcpServers") or {}).items()]
+        for p in plugins:
+            for k in p["mcp"]:
+                mcp.append({"name": k, "scope": "plugin:" + p["name"], "type": ""})
+        out({"ok": True, "plugins": plugins, "skills": skills_in(os.path.join(self.root, "skills")), "mcp": mcp})
+
+
+# ================================================================ CODEX
+
+class Codex:
+    name = "codex"
+    binary = "codex"
+    npm = "@openai/codex"
+    scan_version = 1
+    # Codex runs on a ChatGPT plan or an API key; OpenAI list prices for its
+    # models are not stable enough to estimate, so Codex shows tokens only.
+    has_costs = False
+
+    def __init__(self):
+        self.root = os.environ.get("CODEX_HOME") or os.path.join(HOME, ".codex")
+        self.sessions_dir = os.path.join(self.root, "sessions")
+        self.cache = os.path.join(CACHE_ROOT, "codex")
+        self._names = None
+
+    def cost_of(self, model, t) -> float:
+        return 0.0
+
+    @staticmethod
+    def pretty_model(model):
+        m = str(model or "")
+        mm = re.match(r"gpt-(\d+(?:\.\d+)?)(?:-([a-z0-9-]+))?$", m)
+        if mm:
+            suffix = " " + mm.group(2).replace("-", " ").title() if mm.group(2) else ""
+            return "GPT-" + mm.group(1) + suffix
+        return m
+
+    def thread_names(self):
+        if self._names is None:
+            self._names = {}
+            try:
+                with open(os.path.join(self.root, "session_index.jsonl"), encoding="utf-8") as f:
+                    for line in f:
+                        try:
+                            o = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(o, dict) and o.get("id") and o.get("thread_name"):
+                            self._names[o["id"]] = clip(o["thread_name"], 120)
+            except OSError:
+                pass
+        return self._names
+
+    def title_for(self, st):
+        return self.thread_names().get(st.get("sid") or "") or st.get("title") or ""
+
+    @staticmethod
+    def new_state():
+        return {
+            "off": 0, "ino": 0, "mt": 0, "cwd": "", "sid": "", "title": "", "prompt": "",
+            "model": "", "branch": "", "ctx": 0, "ctxMax": 0, "agents": 0, "last": "", "first": "",
+            "days": {}, "act": [], "tool": None, "pending": None, "mode": "", "total": 0,
+            "busy": False, "since": "", "rl": None, "sub": False, "version": "", "turns": 0,
+        }
+
+    @staticmethod
+    def user_text(content) -> str:
+        parts = []
+        for c in content or []:
+            if isinstance(c, dict) and c.get("type") in ("text", "input_text"):
+                parts.append(str(c.get("text") or ""))
+        text = " ".join(parts).strip()
+        # Harness-injected context (AGENTS.md, environment) is not a prompt.
+        if not text or text.startswith("<") or text.startswith("# AGENTS.md"):
+            return ""
+        return clip(re.sub(r"\[Image #\d+\]\s*", "", text))
+
+    @staticmethod
+    def tool_call(p) -> dict:
+        kind = p.get("type")
+        name = str(p.get("name") or "")
+        detail = ""
+        if kind == "local_shell_call":
+            name = "shell"
+            cmd = ((p.get("action") or {}).get("command")) or []
+            detail = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        elif kind == "web_search_call":
+            name = "web_search"
+            detail = str(((p.get("action") or {}).get("query")) or "")
+        else:
+            raw = p.get("arguments") if kind == "function_call" else p.get("input")
+            args = {}
+            if isinstance(raw, str):
+                try:
+                    args = json.loads(raw)
+                except ValueError:
+                    args = {}
+            if name in ("shell", "exec_command", "container.exec", "local_shell", "shell_command"):
+                cmd = args.get("cmd") or args.get("command") or ""
+                if isinstance(cmd, list):
+                    cmd = " ".join(str(x) for x in cmd[2:] if x) if cmd[:2] in (["bash", "-lc"], ["bash", "-c"], ["sh", "-c"]) else " ".join(str(x) for x in cmd)
+                detail = str(cmd)
+            elif name == "apply_patch":
+                m = re.search(r"\*\*\* (?:Update|Add|Delete) File: (\S+)", str(raw or ""))
+                detail = os.path.basename(m.group(1)) if m else ""
+            elif name == "exec":
+                # Code-mode tool: the script's first meaningful line.
+                lines = [ln.strip() for ln in str(raw or "").splitlines() if ln.strip()]
+                detail = lines[0] if lines else ""
+            elif name == "update_plan":
+                detail = ""
+            elif isinstance(args, dict):
+                for k in ("query", "path", "url", "pattern", "description"):
+                    if args.get(k):
+                        detail = str(args[k])
+                        break
+        detail = re.sub(r"^\s*cd\s+(\"[^\"]*\"|'[^']*'|\S+)\s*&&\s*", "", detail)
+        return {"id": str(p.get("call_id") or p.get("id") or ""), "tool": name, "detail": clip(detail, 90)}
+
+    @staticmethod
+    def mode_of(ctx: dict) -> str:
+        approval = str(ctx.get("approval_policy") or "")
+        sandbox = str((ctx.get("sandbox_policy") or {}).get("type") or "")
+        if approval == "never" and sandbox == "danger-full-access":
+            return "bypassPermissions"
+        if approval == "never":
+            return "dontAsk"
+        if sandbox == "read-only":
+            return "plan"
+        if approval in ("on-failure",):
+            return "acceptEdits"
+        return ""
+
+    def scan_file(self, path: str, st: dict, cutoff_day: str = "") -> dict:
+        st, lines = read_new_lines(path, st, self.new_state)
+        for raw in lines:
+            if not raw:
+                continue
+            head = raw[:300]
+            if (b'"session_meta"' not in head and b'"turn_context"' not in head and b'"event_msg"' not in head
+                    and b'"function_call"' not in head and b'"custom_tool_call' not in head
+                    and b'"local_shell_call"' not in head and b'"web_search_call"' not in head):
+                continue
+            try:
+                o = json.loads(raw)
+            except ValueError:
+                continue
+            t = o.get("type")
+            p = o.get("payload") or {}
+            if not isinstance(p, dict):
+                continue
+            pt = p.get("type")
+            ts = o.get("timestamp") or ""
+            if ts:
+                if not st["first"]:
+                    st["first"] = ts
+                st["last"] = ts
+            if t == "session_meta":
+                st["sid"] = st["sid"] or str(p.get("id") or p.get("session_id") or "")
+                st["cwd"] = st["cwd"] or str(p.get("cwd") or "")
+                st["branch"] = str((p.get("git") or {}).get("branch") or st["branch"] or "")
+                st["version"] = str(p.get("cli_version") or "")
+                src = p.get("source")
+                st["sub"] = isinstance(src, dict) and "subagent" in src
+            elif t == "turn_context":
+                if p.get("model"):
+                    st["model"] = str(p["model"])
+                if p.get("cwd"):
+                    st["cwd"] = str(p["cwd"])
+                st["mode"] = self.mode_of(p)
+            elif t == "response_item" and pt in ("function_call", "custom_tool_call", "local_shell_call", "web_search_call"):
+                call = self.tool_call(p)
+                call["ts"] = round(iso_to_epoch(ts)) if ts else 0
+                st["tool"] = call
+                st["pending"] = call if pt != "web_search_call" else None
+                if call["tool"] in ("spawn_agent", "spawn_subagent", "create_agent"):
+                    st["agents"] += 1
+            elif t == "response_item" and pt in ("function_call_output", "custom_tool_call_output", "local_shell_call_output"):
+                if st.get("pending") and str(p.get("call_id") or "") == st["pending"].get("id"):
+                    st["pending"] = None
+            elif t == "event_msg":
+                if pt == "task_started":
+                    st["busy"] = True
+                    st["since"] = ts
+                    if p.get("model_context_window"):
+                        st["ctxMax"] = int(p["model_context_window"])
+                elif pt in ("task_complete", "turn_aborted"):
+                    st["busy"] = False
+                    st["since"] = ts
+                    st["pending"] = None
+                elif pt == "user_message":
+                    text = self.user_text([{"type": "text", "text": p.get("message")}])
+                    if text:
+                        st["prompt"] = text
+                        st["title"] = st["title"] or clip(text, 120)
+                elif pt == "item_completed":
+                    item = p.get("item") or {}
+                    if isinstance(item, dict) and item.get("type") == "UserMessage":
+                        text = self.user_text(item.get("content"))
+                        if text:
+                            st["prompt"] = text
+                            st["title"] = st["title"] or clip(text, 120)
+                elif pt == "token_count":
+                    info = p.get("info") or {}
+                    rl = p.get("rate_limits")
+                    if isinstance(rl, dict) and (rl.get("primary") or rl.get("secondary")):
+                        st["rl"] = {"ts": iso_to_epoch(ts), **{k: rl.get(k) for k in ("primary", "secondary", "plan_type", "credits")}}
+                    if not isinstance(info, dict):
+                        continue
+                    if info.get("model_context_window"):
+                        st["ctxMax"] = int(info["model_context_window"])
+                    last = info.get("last_token_usage") or {}
+                    total = info.get("total_token_usage") or {}
+                    if last:
+                        st["ctx"] = int(last.get("input_tokens") or 0) + int(last.get("output_tokens") or 0)
+                    tot = int(total.get("total_tokens") or 0)
+                    if tot <= st["total"]:
+                        st["total"] = min(st["total"], tot) if tot else st["total"]
+                        continue  # a repeated reading: nothing new was spent
+                    delta = tot - st["total"]
+                    # Usually one reply per reading (delta == last); after a gap,
+                    # spread the difference in the shape of the cumulative totals.
+                    shape = last if st["total"] and int(last.get("total_tokens") or 0) == delta else total
+                    span = max(1, int(shape.get("total_tokens") or 0))
+                    scale = delta / span
+                    cached = int(shape.get("cached_input_tokens") or 0)
+                    tk = [round(max(0, int(shape.get("input_tokens") or 0) - cached) * scale),
+                          round(int(shape.get("output_tokens") or 0) * scale),
+                          round(int(shape.get("cache_write_input_tokens") or 0) * scale), 0,
+                          round(cached * scale)]
+                    st["total"] = tot
+                    st["turns"] += 1
+                    add_activity(st, ts, tk[1])
+                    add_bucket(st, ts, st["model"] or "codex", tk, cutoff_day)
+        return st
+
+    def rollouts(self, since: float = 0.0):
+        out_paths = []
+        for p in glob.glob(os.path.join(self.sessions_dir, "*", "*", "*", "rollout-*.jsonl")):
+            try:
+                if since and os.stat(p).st_mtime < since:
+                    continue
+            except OSError:
+                continue
+            out_paths.append(p)
+        return out_paths
+
+    # ---- live sessions: codex processes and the rollout each one writes
+    def codex_processes(self):
+        procs = []
+        for d in os.listdir("/proc"):
+            if not d.isdigit():
+                continue
+            pid = int(d)
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    argv = [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+            except OSError:
+                continue
+            if not argv:
+                continue
+            exe = os.path.basename(argv[0])
+            # The npm wrapper is `node .../bin/codex.js`; the real CLI is the
+            # native `codex` binary it starts, so only that one counts.
+            if exe != "codex":
+                continue
+            if any(a in ("app-server", "mcp-server", "mcp", "proto", "login", "logout", "completion") for a in argv[1:2]):
+                continue
+            try:
+                cwd = os.readlink(f"/proc/{pid}/cwd")
+            except OSError:
+                cwd = ""
+            procs.append({"pid": pid, "cwd": cwd, "argv": argv})
+        return procs
+
+    def open_rollouts(self, pid: int):
+        found = []
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                try:
+                    target = os.readlink(f"/proc/{pid}/fd/{fd}")
+                except OSError:
+                    continue
+                if target.startswith(self.sessions_dir) and os.path.basename(target).startswith("rollout-"):
+                    found.append(target)
+        except OSError:
+            pass
+        return found
+
+    def sessions_doc(self):
+        now = time.time()
+        rows = []
+        cache = ScanCache(self)
+        try:
+            procs = self.codex_processes()
+            recent = []
+            if procs:
+                recent = self.rollouts(now - 2 * 86400)
+                recent.sort(key=lambda p: -os.stat(p).st_mtime if os.path.exists(p) else 0)
+            claimed = set()
+            matches = []
+            for pr in procs:
+                paths = [p for p in self.open_rollouts(pr["pid"]) if p not in claimed]
+                if not paths:
+                    # Codex may close its rollout between writes: match by folder,
+                    # the newest rollout started after the process.
+                    started = proc_start(pr["pid"])
+                    for p in recent:
+                        if p in claimed:
+                            continue
+                        st = cache.get(p)
+                        if st.get("sub") or (st.get("cwd") or "") != pr["cwd"]:
+                            continue
+                        if started and iso_to_epoch(st.get("first")) < started - 5:
+                            continue
+                        paths = [p]
+                        break
+                for p in paths[:4]:
+                    claimed.add(p)
+                    matches.append((pr, p))
+            for pr, path in matches:
+                st = cache.get(path)
+                if st.get("sub"):
+                    continue
+                pid = pr["pid"]
+                per, _ = sum_days(st, self.cost_of)
+                busy = bool(st.get("busy"))
+                since = iso_to_epoch(st.get("since")) or iso_to_epoch(st.get("first")) or proc_start(pid)
+                row = {
+                    "key": f"{pid}:{st.get('sid') or path}", "pid": pid, "sessionId": st.get("sid") or "",
+                    "cwd": st.get("cwd") or pr["cwd"], "project": project_name(st.get("cwd") or pr["cwd"]),
+                    "name": "", "kind": "", "status": "busy" if busy else "waiting", "rawStatus": "busy" if busy else "idle",
+                    "since": since, "startedAt": proc_start(pid), "version": st.get("version") or "",
+                    "chain": pid_chain(pid),
+                    "title": self.title_for(st), "prompt": st.get("prompt") or "", "model": st.get("model") or "",
+                    "modelName": self.pretty_model(st.get("model")), "branch": st.get("branch") or "",
+                    "context": st.get("ctx") or 0, "contextMax": st.get("ctxMax") or 0,
+                    "tokens": sum(tok_total(t) for t in per.values()), "cost": 0.0,
+                    "turns": st.get("turns") or 0, "agentCalls": st.get("agents") or 0,
+                    "models": sorted({self.pretty_model(m) for m in per}),
+                    "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
+                    "spark": spark(st.get("act") or [], now), "rate": 0,
+                    "doing": st.get("tool") if busy else None, "approval": None,
+                    "waitKind": "" if busy else "idle", "mode": st.get("mode") or "", "outdated": False,
+                }
+                row["rate"] = round(sum(row["spark"][-5:]) / 5)
+                rows.append(row)
+        finally:
+            cache.close()
+        installed = (read_json(os.path.join(self.cache, "version.json"), {}) or {}).get("result", {}).get("local", "")
+        for r in rows:
+            r["outdated"] = bool(installed and r["version"] and version_newer(installed, r["version"]))
+        rows.sort(key=lambda r: (r["status"] != "waiting", r["since"] if r["status"] == "waiting" else -r["since"]))
+        return {"ok": True, "now": now, "sessions": rows}
+
+    def cmd_sessions(self):
+        out(self.sessions_doc())
+
+    def jobs_doc(self, days: int = 7):
+        return {"ok": True, "now": time.time(), "jobs": []}
+
+    def cmd_jobs(self, days: int = 7):
+        out(self.jobs_doc(days))
+
+    def cmd_version(self):
+        cli_version(self.cache, self.binary, self.npm)
+
+    def auth(self):
+        return read_json(os.path.join(self.root, "auth.json"), {}) or {}
+
+    @staticmethod
+    def jwt_claims(token) -> dict:
+        """The claims of a JWT. Only expiry and plan are used; the token never leaves."""
+        try:
+            part = str(token).split(".")[1]
+            part += "=" * (-len(part) % 4)
+            return json.loads(base64.urlsafe_b64decode(part.encode("ascii")))
+        except (IndexError, ValueError, UnicodeDecodeError):
+            return {}
+
+    def plan_of(self, auth=None):
+        auth = auth if auth is not None else self.auth()
+        claims = self.jwt_claims((auth.get("tokens") or {}).get("id_token") or "")
+        info = claims.get("https://api.openai.com/auth") or {}
+        return str(info.get("chatgpt_plan_type") or "")
+
+    def cmd_health(self):
+        auth = self.auth()
+        tokens = auth.get("tokens") or {}
+        mode = str(auth.get("auth_mode") or ("apikey" if auth.get("OPENAI_API_KEY") else ""))
+        claims = self.jwt_claims(tokens.get("access_token") or "")
+        last_refresh = iso_to_epoch(auth.get("last_refresh"))
+        out({
+            "ok": True, "now": time.time(),
+            "signedIn": bool(tokens.get("access_token") or auth.get("OPENAI_API_KEY")),
+            "authMode": mode, "tokenExpiresAt": float(claims.get("exp") or 0),
+            # Codex refreshes its own sign-in; a refresh that is weeks old means
+            # the CLI has not run, not that sign-in ends, so no hard expiry here.
+            "refreshExpiresAt": 0, "lastRefresh": last_refresh,
+            "plan": self.plan_of(auth), "mcpNeedsAuth": [],
+        })
+
+    def cmd_scan(self):
+        paths = [(p, False) for p in self.rollouts(time.time() - STATS_DAYS * 86400)]
+        build_scan(self, paths)
+
+    def cmd_usage(self, force: bool):
+        """Rate limits as Codex last recorded them: no network, no token use."""
+        now = time.time()
+        newest = None
+        cache = ScanCache(self)
+        try:
+            paths = self.rollouts(now - 8 * 86400)
+            paths.sort(key=lambda p: -os.stat(p).st_mtime if os.path.exists(p) else 0)
+            for p in paths[:40]:
+                rl = cache.get(p).get("rl")
+                if rl and (newest is None or rl.get("ts", 0) > newest.get("ts", 0)):
+                    newest = rl
+        finally:
+            cache.close()
+        windows = []
+        plan = ""
+        extra = None
+        if newest:
+            plan = str(newest.get("plan_type") or "")
+            for key in ("primary", "secondary"):
+                w = newest.get(key)
+                if not isinstance(w, dict):
+                    continue
+                minutes = int(w.get("window_minutes") or 0)
+                group = "session" if 0 < minutes <= 24 * 60 else "weekly"
+                resets = float(w.get("resets_at") or 0)
+                if not resets and w.get("resets_in_seconds") is not None:
+                    resets = newest.get("ts", now) + float(w["resets_in_seconds"])
+                pct = float(w.get("used_percent") or 0)
+                if resets and resets < now:
+                    pct, resets = 0.0, 0.0  # the window has reset since Codex last ran
+                windows.append({"id": group, "label": "Session" if group == "session" else "Weekly", "group": group,
+                                "pct": pct, "resetsAt": resets, "windowSec": minutes * 60 or WINDOW_SECONDS[group],
+                                "severity": "", "active": False})
+            credits = newest.get("credits") or {}
+            if isinstance(credits, dict) and credits.get("has_credits"):
+                try:
+                    balance = float(credits.get("balance") or 0)
+                except (TypeError, ValueError):
+                    balance = 0.0
+                extra = {"used": 0, "currency": "credits", "limit": None, "balance": balance, "pct": None,
+                         "unlimited": bool(credits.get("unlimited"))}
+            if windows:
+                record_history(self.cache, newest.get("ts", now), windows)
+        plan = plan or self.plan_of()
+        out({"ok": bool(windows), "windows": windows, "breakdown": [], "extra": extra,
+             "plan": plan.capitalize() if plan else "", "updatedAt": newest.get("ts", 0) if newest else 0,
+             "stale": False, "error": "" if windows else "no rate limits recorded yet: use codex once",
+             "retryAt": 0, "source": "local", "now": now, "history": history_for(self.cache, now, windows)})
+
+    def cmd_status(self):
+        status_page(self.cache, "https://status.openai.com/api/v2/summary.json", "https://status.openai.com")
+
+    def cmd_inventory(self):
+        cfg = {}
+        try:
+            import tomllib
+            with open(os.path.join(self.root, "config.toml"), "rb") as f:
+                cfg = tomllib.load(f)
+        except (OSError, ValueError, ImportError):
+            cfg = {}
+        plugins = []
+        for key, val in (cfg.get("plugins") or {}).items():
+            name, _, market = str(key).partition("@")
+            enabled = not (isinstance(val, dict) and val.get("enabled") is False)
+            plugins.append({"name": name, "market": market, "version": "", "enabled": enabled,
+                            "skills": [], "commands": [], "agents": [], "mcp": []})
+        plugins.sort(key=lambda p: p["name"])
+        mcp = []
+        for k, v in (cfg.get("mcp_servers") or {}).items():
+            v = v if isinstance(v, dict) else {}
+            mcp.append({"name": k, "scope": "user", "type": "stdio" if v.get("command") else "http",
+                        "enabled": v.get("enabled") is not False})
+        out({"ok": True, "plugins": plugins, "skills": skills_in(os.path.join(self.root, "skills")), "mcp": mcp})
+
+
+# ================================================================ watch
+
+def active_window_pid() -> int:
+    if not shutil.which("xdotool") or not os.environ.get("DISPLAY"):
+        return 0
+    try:
+        res = subprocess.run(["xdotool", "getactivewindow", "getwindowpid"],
+                             capture_output=True, text=True, timeout=3)
+        return int((res.stdout or "0").strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def without_now(doc):
+    return json.dumps({k: v for k, v in doc.items() if k != "now"}, sort_keys=True, separators=(",", ":"))
+
+
+def cmd_watch(prov, interval_ms: int) -> None:
+    """Stream {"kind": "sessions"|"jobs", ...} lines, only when something changed.
+
+    One long-running helper replaces a process launch per poll. A heartbeat
+    line goes out every 30 seconds so the shell can tell the stream is alive.
+    """
+    interval = max(0.75, min(10.0, interval_ms / 1000.0))
+    last = {"sessions": "", "jobs": ""}
+    sent_at = 0.0
+    tick = 0
+    states = {}
+    focused = 0
+    while True:
+        now = time.time()
+        doc = prov.sessions_doc()
+        # The terminal you are looking at gets no card, only the sound. Ask
+        # X11 which window is active only when a session changed state.
+        seen = {r["key"]: r["status"] + (r.get("waitKind") or "") for r in doc.get("sessions") or []}
+        if any(states.get(k) != v for k, v in seen.items()):
+            focused = active_window_pid()
+        states = seen
+        doc["focusedPid"] = focused
+        docs = {"sessions": doc}
+        if tick % max(1, int(15 / interval)) == 0:
+            docs["jobs"] = prov.jobs_doc()
+        for kind, doc in docs.items():
+            key = without_now(doc)
+            if key != last[kind] or (kind == "sessions" and now - sent_at >= 30):
+                last[kind] = key
+                if kind == "sessions":
+                    sent_at = now
+                sys.stdout.write(json.dumps({"kind": kind, **doc}, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+        tick += 1
+        time.sleep(interval)
+
+
+# ================================================================ X11 focus
+
+def cmd_focus(pids) -> None:
+    """Raise the first window owned by one of the pids (a session's ancestry)."""
+    if not shutil.which("xdotool"):
+        return out({"ok": False, "error": "xdotool is not installed"})
+    for pid in pids:
+        if not pid.isdigit():
+            continue
+        try:
+            res = subprocess.run(["xdotool", "search", "--onlyvisible", "--pid", pid],
+                                 capture_output=True, text=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        wins = [w for w in (res.stdout or "").split() if w.isdigit()]
+        if not wins:
+            continue
+        try:
+            subprocess.run(["xdotool", "windowactivate", wins[0]], capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return out({"ok": False, "error": "could not activate the window"})
+        return out({"ok": True, "pid": int(pid), "window": int(wins[0])})
+    out({"ok": False, "error": "no window"})
+
+
+# ================================================================ sounds
+#
+# Agent Pulse's own tones, composed by Claude Pulse's make-sounds.py (MIT):
+# a small additive bell per note, rendered once into the cache.
+
+RATE = 44100
+PEAK = 10 ** (-3 / 20)
+VOICES = {
+    "bell": [(1.0, 1.0, 0.90), (2.0, 0.28, 0.45), (2.76, 0.22, 0.30), (5.40, 0.08, 0.12), (8.93, 0.03, 0.06)],
+    "marimba": [(1.0, 1.0, 0.34), (3.93, 0.32, 0.07), (9.24, 0.07, 0.025)],
+    "glass": [(1.0, 1.0, 1.40), (2.32, 0.30, 0.80), (4.25, 0.16, 0.50), (6.63, 0.06, 0.30)],
+}
+NOTE = {"C4": 261.63, "E4": 329.63, "A5": 880.00, "D6": 1174.66, "G5": 783.99, "C6": 1046.50, "E6": 1318.51}
+TUNES = {
+    "finished": [("G5", 0.00, 0.85), ("C6", 0.13, 0.85), ("E6", 0.26, 1.00)],
+    "needs": [("A5", 0.00, 0.95), ("D6", 0.15, 1.00)],
+    "warning": [("E4", 0.00, 1.00), ("C4", 0.22, 0.90)],
+}
+SOUND_SETS = {"claude": "bell", "claude-marimba": "marimba", "claude-glass": "glass",
+              "pulse": "bell", "pulse-marimba": "marimba", "pulse-glass": "glass"}
+
+
+def render_tone(voice: str, kind: str, path: str) -> None:
+    partials = VOICES[voice]
+    notes = TUNES[kind]
+    tail = max(d for _, _, d in partials) * 4.5
+    length = int(RATE * (notes[-1][1] + tail + 0.3))
+    buf = [0.0] * length
+    attack = int(RATE * 0.004)
+    for name, start, level in notes:
+        f0 = NOTE[name]
+        s0 = int(RATE * start)
+        for ratio, amp, decay in partials:
+            freq = f0 * ratio
+            if freq > RATE / 2.2:
+                continue
+            n = min(length - s0, int(RATE * decay * 6))
+            w = 2 * math.pi * freq / RATE
+            for i in range(n):
+                env = math.exp(-i / (RATE * decay))
+                if i < attack:
+                    env *= i / attack
+                buf[s0 + i] += level * amp * env * math.sin(w * i)
+    # A short feedback delay for a little room.
+    d = int(RATE * 0.083)
+    for i in range(d, length):
+        buf[i] += 0.18 * buf[i - d]
+    peak = max(abs(x) for x in buf) or 1.0
+    scale = PEAK / peak
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with wave.open(tmp, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(RATE)
+        wf.writeframes(b"".join(struct.pack("<h", int(max(-1.0, min(1.0, x * scale)) * 32767)) for x in buf))
+    os.replace(tmp, path)
+
+
+def sound_file(name: str, kind: str) -> str:
+    n = str(name or "").strip()
+    if n in ("", "none", "off") or kind not in TUNES:
+        return ""
+    if n in SOUND_SETS:
+        voice = SOUND_SETS[n]
+        path = os.path.join(CACHE_ROOT, "sounds", f"{voice}-{kind}.wav")
+        if not os.path.exists(path):
+            render_tone(voice, kind, path)
+        return path
+    if n.startswith("/"):
+        return n if os.path.isfile(n) else ""
+    if not re.match(r"^[A-Za-z0-9._-]+$", n):
+        return ""
+    return "/usr/share/sounds/freedesktop/stereo/" + (n if re.search(r"\.(oga|ogg|wav)$", n) else n + ".oga")
+
+
+def cmd_play(kind: str, name: str, volume: str) -> None:
+    path = sound_file(name, kind)
+    if not path or not os.path.exists(path):
+        return out({"ok": False, "error": "no sound"})
+    try:
+        vol = max(0.0, min(1.0, float(volume)))
+    except ValueError:
+        vol = 0.7
+    player = shutil.which("pw-play") or shutil.which("paplay")
+    if not player:
+        return out({"ok": False, "error": "pw-play is not installed"})
+    args = [player, "--volume", str(vol), path] if player.endswith("pw-play") else [player, "--volume", str(int(vol * 65536)), path]
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        return out({"ok": False, "error": str(e)})
+    out({"ok": True, "file": path})
+
+
+# ================================================================ main
+
+PROVIDERS = {"claude": Claude, "codex": Codex}
+USAGE = ("usage: dwm-quickshell-agent-pulse claude|codex sessions|scan|usage|status|inventory|jobs|version|health\n"
+         "       dwm-quickshell-agent-pulse agent-pulse focus <pid>... | play <kind> <sound> <volume>")
+
+
+def main(argv):
+    which = argv[1] if len(argv) > 1 else ""
+    cmd = argv[2] if len(argv) > 2 else ""
+    try:
+        if which == "agent-pulse":
+            if cmd == "focus":
+                cmd_focus(argv[3:])
+            elif cmd == "play" and len(argv) >= 6:
+                cmd_play(argv[3], argv[4], argv[5])
+            else:
+                out({"ok": False, "error": USAGE})
+            return 0
+        if which not in PROVIDERS:
+            out({"ok": False, "error": USAGE})
+            return 0
+        # Screenshot mode: with <cache>/<provider>/demo.json present, every
+        # command answers from that file instead of your real data.
+        prov = PROVIDERS[which]()
+        demo = read_json(os.path.join(prov.cache, "demo.json"))
+        if isinstance(demo, dict) and cmd == "watch" and "sessions" in demo:
+            try:
+                for kind in ("sessions", "jobs"):
+                    if isinstance(demo.get(kind), dict):
+                        sys.stdout.write(json.dumps({"kind": kind, **demo[kind]}, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+                while True:
+                    time.sleep(3600)
+            except (BrokenPipeError, KeyboardInterrupt):
+                pass
+            return 0
+        if isinstance(demo, dict) and cmd in demo:
+            out(demo[cmd])
+            return 0
+        if cmd == "watch":
+            try:
+                cmd_watch(prov, int(argv[3]) if len(argv) > 3 and argv[3].isdigit() else 1500)
+            except (BrokenPipeError, KeyboardInterrupt):
+                pass
+            return 0
+        if cmd == "sessions":
+            prov.cmd_sessions()
+        elif cmd == "scan":
+            prov.cmd_scan()
+        elif cmd == "usage":
+            prov.cmd_usage("--force" in argv)
+        elif cmd == "status":
+            prov.cmd_status()
+        elif cmd == "inventory":
+            prov.cmd_inventory()
+        elif cmd == "jobs":
+            prov.cmd_jobs(int(argv[3]) if len(argv) > 3 and argv[3].isdigit() else 7)
+        elif cmd == "version":
+            prov.cmd_version()
+        elif cmd == "health":
+            prov.cmd_health()
+        else:
+            out({"ok": False, "error": USAGE})
+    except Exception as e:  # never break the bar: errors are data
+        out({"ok": False, "error": f"{type(e).__name__}: {e}"})
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
