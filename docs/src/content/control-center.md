@@ -72,8 +72,8 @@ real output volume, including values above 100%, while volume sliders set
 
 Agent Pulse shows Claude Code and Codex in the panel. Turn it on in Bar Widgets
 or Settings > Appearance > Panel widgets. Its pill sits left of the
-notification bell: the Codex mark, the highest 5-hour limit (or weekly one)
-of the two agents, and a badge with every session waiting for you (red while
+notification bell: the Codex mark, how much is left of the closest 5-hour
+limit (or weekly one) of the two agents, and a badge with every session waiting for you (red while
 one waits for an approval). The mark breathes while an agent works and shakes
 when a session finishes or needs you. Left click opens the panel (on the agent
 that needs you, if one does), right click jumps to the session that has
@@ -88,8 +88,9 @@ spend (Claude) or tokens (Codex), and sessions waiting. Then five tabs:
   now, the model, permission mode, branch, tokens, cost (Claude), context and
   the last 30 minutes of activity. Click a row to jump to its terminal; hover
   for copy ID, open folder, open in editor, pin, and new session.
-- **Usage**: each limit as a meter with an even-pace mark, the pace, a
-  forecast, and the time to reset.
+- **Usage**: each limit as a meter of what is left, with an even-pace mark,
+  the pace, a forecast, and the time to reset. Limits everywhere read as what
+  is left; set `"showRemaining": false` to show what is used instead.
 - **Stats**: today, 7 days and 30 days, a 7-day chart, projects, and models.
 - **History**: search the last 30 days and resume a session in a terminal.
 - **Setup**: CLI version, sign-in, alert sounds, plugins, skills and MCP

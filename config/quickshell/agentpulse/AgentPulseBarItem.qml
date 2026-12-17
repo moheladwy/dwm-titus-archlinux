@@ -58,8 +58,8 @@ RowLayout {
         if (!p) return "";
         const parts = [p.label];
         const w = p.mainWin;
-        if (w) parts.push(w.label + " " + Math.round(w.pct) + "%" + (w.resetsAt ? ", resets in " + Model.duration(w.resetsAt - root.pulse.now) : ""));
-        if (p.bw.worst && p.bw.worst.pct >= 90) parts.push(p.bw.worst.label + " " + Math.round(p.bw.worst.pct) + "%");
+        if (w) parts.push(w.label + " " + root.pulse.limitText(w.pct) + (w.resetsAt ? ", resets in " + Model.duration(w.resetsAt - root.pulse.now) : ""));
+        if (p.bw.worst && p.bw.worst.pct >= 90) parts.push(p.bw.worst.label + " " + root.pulse.limitText(p.bw.worst.pct));
         if (p.sessions.length) parts.push(p.sessions.length + (p.sessions.length === 1 ? " session" : " sessions")
             + (p.waiting ? ", " + p.waiting + " waiting" : "") + (p.busy ? ", " + p.busy + " working" : ""));
         if (p.incident) parts.push("status: " + p.status.description);
@@ -148,7 +148,7 @@ RowLayout {
                     objectName: "agentPulsePercent-" + (pill.isCombined ? "all" : pill.p.provider)
                     visible: root.pulse.showPercent && pill.p.mainWin !== null
                     anchors.verticalCenter: parent.verticalCenter
-                    text: pill.p.mainWin ? Math.round(pill.p.mainWin.pct) + "%" : ""
+                    text: pill.p.mainWin ? root.pulse.pctText(pill.p.mainWin.pct) : ""
                     // One pill for both agents: the colour says how close the nearest limit is.
                     color: pill.isCombined && root.pulse.colorBar && pill.p.mainWin && pill.p.mainWin.pct >= 75
                         ? root.pulse.codex.gauge(pill.p.mainWin.pct) : Theme.textStrong

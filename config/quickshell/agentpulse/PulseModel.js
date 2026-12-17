@@ -405,7 +405,7 @@ function cardSpec(a) {
   case "context": return { headline: "Context " + (a.pct || "") + "%", tone: "amber", button: "Go to terminal", sticky: false, glyph: "\u{f0026}" }
   case "jobdone": return { headline: "Background job done", tone: "sage", button: j.sessionId ? "Resume" : "", sticky: false, glyph: "\u{f012c}" }
   case "jobblocked": return { headline: "Background job " + (j.state || "blocked"), tone: "red", button: j.sessionId ? "Resume" : "", sticky: false, glyph: "\u{f0026}" }
-  case "limit": return { headline: (a.window ? a.window.label : "Limit") + " at " + Math.round(a.window ? a.window.pct : 0) + "%", tone: a.threshold >= 90 ? "red" : "amber", button: "", sticky: false, glyph: "\u{f029a}" }
+  case "limit": return { headline: (a.window ? a.window.label : "Limit") + (a.remaining ? ": " + limitText(a.window ? a.window.pct : 0, true) : " at " + Math.round(a.window ? a.window.pct : 0) + "%"), tone: a.threshold >= 90 ? "red" : "amber", button: "", sticky: false, glyph: "\u{f029a}" }
   case "reset": return { headline: (a.window ? a.window.label : "Limit") + " reset", tone: "sage", button: "", sticky: false, glyph: "\u{f029a}" }
   case "mcp": return { headline: "MCP needs sign-in", tone: "red", button: "", sticky: false, glyph: "\u{f048b}" }
   case "login": return { headline: "Sign-in ending", tone: a.expired ? "red" : "amber", button: "", sticky: false, glyph: "\u{f0306}" }
@@ -555,6 +555,18 @@ function chartBars(chart) {
   return (chart || []).map(function(c) { return { label: c.label, cost: c.cost, tokens: c.tokens, ratio: max > 0 ? c.cost / max : 0 } })
 }
 
+// Limits can be shown as what is left (the default) or what is used.
+function remaining(pct) {
+  return Math.max(0, Math.min(100, 100 - (Number(pct) || 0)))
+}
+function shownPct(pct, remainingMode) {
+  return remainingMode ? remaining(pct) : Math.max(0, Math.min(100, Number(pct) || 0))
+}
+// "18% left" or "82% used".
+function limitText(pct, remainingMode) {
+  return Math.round(shownPct(pct, remainingMode)) + (remainingMode ? "% left" : "% used")
+}
+
 // Settings may arrive as strings: "false", "0", "off" mean false.
 function truthy(v, fallback) {
   if (v === undefined || v === null || v === "") return fallback
@@ -568,6 +580,7 @@ var EXPORTS = {
   sortSessions: sortSessions, waitingCount: waitingCount, busyCount: busyCount,
   sessionAlerts: sessionAlerts, limitAlerts: limitAlerts, barWindow: barWindow,
   matches: matches, filterRecent: filterRecent, chartBars: chartBars, truthy: truthy, hue: hue,
+  remaining: remaining, shownPct: shownPct, limitText: limitText,
   claudePalette: claudePalette, codexPalette: codexPalette, providerPalette: providerPalette, sessionKey: sessionKey,
   claudeMark: claudeMark, projectColor: projectColor,
   jobAlerts: jobAlerts, cardSpec: cardSpec, trimLog: trimLog, toolGlyph: toolGlyph, doingLabel: doingLabel, waitLabel: waitLabel, modeInfo: modeInfo,

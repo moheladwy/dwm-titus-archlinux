@@ -68,6 +68,7 @@ The Setup tab writes the sound keys.
 | `barStyle` | `single` | `single`: one pill with the Codex mark, the highest limit and every waiting session; `split`: one pill per agent |
 | `claudeTab`, `codexTab` | `true` | Show the agent's tab (and its pill with `split`) |
 | `barWindow` | `session` | Limit on the bar: `session` or `weekly` |
+| `showRemaining` | `true` | Show limits as what is left (`18% left`); `false` shows what is used |
 | `showPercent` | `true` | Percentage next to the mark |
 | `showWaitingCount` | `true` | Badge with sessions waiting |
 | `pulse` | `true` | Shake the mark when a session finishes or needs you |

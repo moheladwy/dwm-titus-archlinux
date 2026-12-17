@@ -150,7 +150,7 @@ ClickAwayPopup {
                                 anchors.verticalCenter: parent.verticalCenter
                                 visible: agentTab.modelData.mainWin !== null
                                 textFormat: Text.PlainText
-                                text: agentTab.modelData.mainWin ? Math.round(agentTab.modelData.mainWin.pct) + "%" : ""
+                                text: agentTab.modelData.mainWin ? root.pulse.pctText(agentTab.modelData.mainWin.pct) : ""
                                 color: agentTab.modelData.mainWin ? agentTab.modelData.gauge(agentTab.modelData.mainWin.pct) : root.p.dim
                                 font.family: root.p.fontFamily
                                 font.pixelSize: root.p.fCaption
@@ -257,9 +257,9 @@ ClickAwayPopup {
                 Ring {
                     Layout.preferredWidth: root.p.sp(62)
                     Layout.preferredHeight: root.p.sp(62)
-                    pct: root.p.sessionWin ? root.p.sessionWin.pct : 0
+                    used: root.p.sessionWin ? root.p.sessionWin.pct : 0
                     known: root.p.sessionWin !== null
-                    caption: "session"
+                    caption: root.pulse.showRemaining ? "session left" : "session"
                     onClicked: root.pulse.tab = 1
                 }
 
@@ -281,9 +281,9 @@ ClickAwayPopup {
                     Divider {}
                     HeroStat {
                         Layout.fillWidth: true
-                        value: root.p.weeklyWin ? Math.round(root.p.weeklyWin.pct) + "%" : "\u2013"
+                        value: root.p.weeklyWin ? root.pulse.pctText(root.p.weeklyWin.pct) : "\u2013"
                         tint: root.p.weeklyWin ? root.p.gauge(root.p.weeklyWin.pct) : root.p.fg
-                        caption: "weekly"
+                        caption: root.pulse.showRemaining ? "weekly left" : "weekly"
                         onClicked: root.pulse.tab = 1
                     }
                     Divider {}
@@ -1087,7 +1087,9 @@ ClickAwayPopup {
     // Session ring: track, a gauge-coloured arc that sweeps to its value, % inside.
     component Ring: Item {
         id: rg
-        property real pct: 0
+        // used: the limit's used percentage; the ring shows used or what is left.
+        property real used: 0
+        readonly property real pct: root.pulse.shownPct(used)
         property bool known: false
         property string caption: ""
         property real shown: 0
@@ -1096,7 +1098,7 @@ ClickAwayPopup {
         Component.onCompleted: shown = pct
         Behavior on shown { NumberAnimation { duration: Theme.reducedMotion ? 0 : 700; easing.type: Easing.OutCubic } }
         onShownChanged: arc.requestPaint()
-        readonly property color tone: root.p.gauge(pct)
+        readonly property color tone: root.p.gauge(used)
         onToneChanged: arc.requestPaint()
         HoverHandler { cursorShape: Qt.PointingHandCursor }
         TapHandler { onTapped: rg.clicked() }
@@ -1206,12 +1208,20 @@ ClickAwayPopup {
                 font.pixelSize: root.p.fCaption
             }
             Item { Layout.fillWidth: true }
-            Text { textFormat: Text.PlainText; text: Math.round(lm.w.pct || 0) + "%"; color: lm.c; font.family: root.p.fontFamily; font.pixelSize: Math.round(root.p.fTitle * 1.1); font.bold: true }
+            Text { textFormat: Text.PlainText; text: root.pulse.pctText(lm.w.pct || 0); color: lm.c; font.family: root.p.fontFamily; font.pixelSize: Math.round(root.p.fTitle * 1.1); font.bold: true }
+            Text { Layout.alignment: Qt.AlignBaseline; textFormat: Text.PlainText; text: root.pulse.showRemaining ? "left" : "used"; color: root.p.faint; font.family: root.p.fontFamily; font.pixelSize: root.p.fCaption }
         }
         Item {
             width: parent.width
             height: root.p.sp(8)
             Rectangle {
+                visible: root.pulse.showRemaining
+                anchors.fill: parent
+                radius: root.p.radius
+                color: root.p.line
+            }
+            Rectangle {
+                visible: !root.pulse.showRemaining
                 anchors.fill: parent
                 radius: root.p.radius
                 opacity: 0.16
@@ -1223,7 +1233,17 @@ ClickAwayPopup {
                     GradientStop { position: 0.9; color: root.p.pal.red }
                 }
             }
+            // What is left: one bar in the gauge colour of what is used.
+            Rectangle {
+                visible: root.pulse.showRemaining
+                width: parent.width * root.pulse.shownPct(lm.w.pct || 0) / 100
+                height: parent.height
+                radius: root.p.radius
+                color: lm.c
+                Behavior on width { NumberAnimation { duration: Theme.reducedMotion ? 0 : 600; easing.type: Easing.OutCubic } }
+            }
             Item {
+                visible: !root.pulse.showRemaining
                 width: parent.width * Math.max(0, Math.min(1, (lm.w.pct || 0) / 100))
                 height: parent.height
                 clip: true
@@ -1243,7 +1263,8 @@ ClickAwayPopup {
             }
             Rectangle {
                 visible: lm.pc.state !== "unknown"
-                x: parent.width * lm.pc.elapsed / 100 - width / 2
+                // An even burn rate: used so far, or left so far.
+                x: parent.width * (root.pulse.showRemaining ? 100 - lm.pc.elapsed : lm.pc.elapsed) / 100 - width / 2
                 y: -root.p.sp(3)
                 width: 2
                 height: parent.height + root.p.sp(6)

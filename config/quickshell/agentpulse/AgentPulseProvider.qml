@@ -304,10 +304,10 @@ Scope {
             const a = r.alerts[i];
             const w = a.window;
             if (a.kind === "reset") {
-                pulse.raiseAlert(root, { kind: "reset", window: w, body: w.label + " is back to " + Math.round(w.pct) + "%." });
+                pulse.raiseAlert(root, { kind: "reset", window: w, body: w.label + " is back to " + pulse.limitText(w.pct) + "." });
             } else {
                 if (a.threshold >= 90) pulse.playSound("warning");
-                pulse.raiseAlert(root, { kind: "limit", window: w, threshold: a.threshold,
+                pulse.raiseAlert(root, { kind: "limit", window: w, threshold: a.threshold, remaining: pulse.showRemaining,
                     body: "Resets in " + Model.duration(w.resetsAt - Date.now() / 1000) + "." });
             }
         }
@@ -330,7 +330,7 @@ Scope {
 
     function status_line() {
         const lines = [];
-        if (mainWin) lines.push(label + " " + mainWin.label + " " + Math.round(mainWin.pct) + "%");
+        if (mainWin) lines.push(label + " " + mainWin.label + " " + pulse.limitText(mainWin.pct));
         for (let i = 0; i < sessions.length; i++) {
             const s = sessions[i];
             lines.push(provider + "\t" + s.status + "\t" + s.project + "\t" + (s.modelName || "") + "\t"

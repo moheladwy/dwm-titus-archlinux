@@ -35,7 +35,7 @@ Scope {
     // ---------------------------------------------------------------- settings
 
     readonly property var defaults: ({
-        colorScheme: "agent", barStyle: "single", barWindow: "session", showPercent: true, showWaitingCount: true,
+        colorScheme: "agent", barStyle: "single", barWindow: "session", showRemaining: true, showPercent: true, showWaitingCount: true,
         pulse: true, colorBar: true, contextual: false, pollMs: 1500, usageIntervalSec: 300,
         alertWaiting: true, waitingDelaySec: 10, finishedAfterSec: 120, alertLimits: true,
         statusCheck: true, costEstimates: true, sounds: true, soundFinished: "pulse",
@@ -79,6 +79,11 @@ Scope {
 
     readonly property string barWhich: String(setting("barWindow")).toLowerCase() === "weekly" ? "weekly" : "session"
     readonly property bool showPercent: flag("showPercent", true)
+    // Limits show what is left (default) or, with showRemaining false, what is used.
+    readonly property bool showRemaining: flag("showRemaining", true)
+    function shownPct(pct) { return Model.shownPct(pct, showRemaining); }
+    function pctText(pct) { return Math.round(shownPct(pct)) + "%"; }
+    function limitText(pct) { return Model.limitText(pct, showRemaining); }
     readonly property bool showWaiting: flag("showWaitingCount", true)
     readonly property bool pulseOn: flag("pulse", true)
     readonly property bool colorBar: flag("colorBar", true)
