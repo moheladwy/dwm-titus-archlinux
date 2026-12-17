@@ -19,6 +19,7 @@ Provider-independent commands:
   agent-pulse focus <pid>...           raise the first X11 window owned by a pid
   agent-pulse play <kind> <sound> <volume>
                                        play an alert tone with pw-play
+  agent-pulse prepare-sounds           render Agent Pulse's own tones into the cache
 
 Everything is read-only with respect to Claude Code and Codex. The helper
 writes only its own cache in ${XDG_CACHE_HOME:-~/.cache}/agent-pulse/. It never
@@ -282,6 +283,33 @@ class ScanCache:
             write_json(self.path, self.data)
         fcntl.flock(self.lock, fcntl.LOCK_UN)
         self.lock.close()
+
+
+class LiveCache:
+    """In-memory scan state for the watch loop: no lock, no disk reads.
+
+    watch only reads the transcripts of live sessions, so keeping their state
+    in memory avoids parsing the whole 30-day scan cache on every poll. Files
+    not touched for an hour are forgotten.
+    """
+
+    def __init__(self, provider):
+        self.provider = provider
+        self.files = {}
+        self.seen = {}
+
+    def get(self, path, cutoff_day=""):
+        st = self.files.get(path) or self.provider.new_state()
+        st = self.provider.scan_file(path, st, cutoff_day)
+        self.files[path] = st
+        self.seen[path] = time.time()
+        return st
+
+    def close(self):
+        cutoff = time.time() - 3600
+        for path in [p for p, t in self.seen.items() if t < cutoff]:
+            self.files.pop(path, None)
+            self.seen.pop(path, None)
 
 
 def read_new_lines(path: str, st: dict, fresh):
@@ -642,6 +670,7 @@ class Claude:
             head = raw[:400].replace(b'": "', b'":"')
             if (b'"type":"assistant"' not in head and b'"assistant"' not in raw[:2000]
                     and b'"ai-title"' not in head and b'"last-prompt"' not in head and b'"type":"user"' not in head
+                    and b'"type":"user"' not in raw[:2000]
                     and b'"permission-mode"' not in head):
                 continue
             try:
@@ -740,76 +769,86 @@ class Claude:
             return p, os.path.dirname(p)
         return None, None
 
-    def sessions_doc(self):
+    def sessions_doc(self, cache=None):
         rows = []
-        cache = ScanCache(self)
+        owned = cache is None
+        cache = cache or ScanCache(self)
         try:
             for path in glob.glob(os.path.join(self.sessions_dir, "*.json")):
-                d = read_json(path)
-                if not isinstance(d, dict):
-                    continue
-                pid = int(d.get("pid") or 0)
-                if not pid_alive(pid):
-                    continue
-                sid = d.get("sessionId") or ""
-                cwd = d.get("cwd") or ""
-                status = str(d.get("status") or "")
-                row = {
-                    "key": str(pid), "pid": pid, "sessionId": sid, "cwd": cwd, "project": project_name(cwd),
-                    "name": d.get("name") or "", "kind": d.get("kind") or "",
-                    "status": "busy" if status == "busy" else "waiting", "rawStatus": status,
-                    "since": int(d.get("statusUpdatedAt") or d.get("updatedAt") or d.get("startedAt") or 0) / 1000,
-                    "startedAt": int(d.get("startedAt") or 0) / 1000,
-                    "version": d.get("version") or "",
-                    "chain": pid_chain(pid),
-                    "title": "", "prompt": "", "model": "", "modelName": "", "branch": "",
-                    "context": 0, "contextMax": 0, "tokens": 0, "cost": 0.0, "turns": 0, "agentCalls": 0,
-                    "models": [], "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
-                    "spark": [0] * 30, "rate": 0,
-                    "doing": None, "approval": None, "waitKind": "", "mode": "", "outdated": False,
-                }
-                tpath, pdir = self.find_transcript(sid, cwd)
-                if tpath:
-                    st = cache.get(tpath)
-                    per, cost = sum_days(st, self.cost_of)
-                    row.update({
-                        "title": st["title"], "prompt": st["prompt"], "model": st["model"],
-                        "modelName": self.pretty_model(st["model"]), "branch": st["branch"],
-                        "context": st["ctx"], "agentCalls": st["agents"],
-                        "tokens": sum(tok_total(t) for t in per.values()),
-                        "turns": sum(t[5] for t in per.values()),
-                        "cost": round(cost, 4),
-                        "models": sorted({self.pretty_model(m) for m in per}),
-                    })
-                    row["sub"], acts = self.subagent_info(cache, pdir, sid)
-                    now = time.time()
-                    row["spark"] = spark((st.get("act") or []) + acts, now)
-                    row["rate"] = round(sum(row["spark"][-5:]) / 5)
-                    row["mode"] = st.get("mode") or ""
-                    if row["status"] == "busy":
-                        row["doing"] = st.get("tool")
-                    else:
-                        # Claude Code sets status "waiting" while a permission, question
-                        # or plan dialog is on screen ("idle" = the turn is over). The
-                        # tool call itself reaches the transcript only after you answer,
-                        # so the status is the signal and the transcript adds detail.
-                        pend = st.get("pending")
-                        if status == "waiting" or pend:
-                            call = dict(pend) if pend else {"tool": "", "detail": ""}
-                            call["id"] = (call.get("id") or "") + "@" + str(int(d.get("statusUpdatedAt") or 0))
-                            row["approval"] = call
-                            row["waitKind"] = ({"AskUserQuestion": "question", "ExitPlanMode": "plan"}.get(call.get("tool"))
-                                               or ("approval" if call.get("tool") else ("plan" if row["mode"] == "plan" else "input")))
-                        else:
-                            row["waitKind"] = "idle"
-                rows.append(row)
+                try:
+                    row = self.session_row(cache, path)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    row = None  # one malformed registry file must not hide the rest
+                if row:
+                    rows.append(row)
         finally:
-            cache.close()
+            if owned:
+                cache.close()
         installed = (read_json(os.path.join(self.cache, "version.json"), {}) or {}).get("result", {}).get("local", "")
         for r in rows:
             r["outdated"] = bool(installed and r["version"] and version_newer(installed, r["version"]))
         rows.sort(key=lambda r: (r["status"] != "waiting", r["since"] if r["status"] == "waiting" else -r["since"]))
         return {"ok": True, "now": time.time(), "sessions": rows}
+
+    def session_row(self, cache, path):
+        d = read_json(path)
+        if not isinstance(d, dict):
+            return None
+        pid = int(d.get("pid") or 0)
+        if not pid_alive(pid):
+            return None
+        sid = d.get("sessionId") or ""
+        cwd = d.get("cwd") or ""
+        status = str(d.get("status") or "")
+        row = {
+            "key": str(pid), "pid": pid, "sessionId": sid, "cwd": cwd, "project": project_name(cwd),
+            "name": d.get("name") or "", "kind": d.get("kind") or "",
+            "status": "busy" if status == "busy" else "waiting", "rawStatus": status,
+            "since": int(d.get("statusUpdatedAt") or d.get("updatedAt") or d.get("startedAt") or 0) / 1000,
+            "startedAt": int(d.get("startedAt") or 0) / 1000,
+            "version": d.get("version") or "",
+            "chain": pid_chain(pid),
+            "title": "", "prompt": "", "model": "", "modelName": "", "branch": "",
+            "context": 0, "contextMax": 0, "tokens": 0, "cost": 0.0, "turns": 0, "agentCalls": 0,
+            "models": [], "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
+            "spark": [0] * 30, "rate": 0,
+            "doing": None, "approval": None, "waitKind": "", "mode": "", "outdated": False,
+        }
+        tpath, pdir = self.find_transcript(sid, cwd)
+        if tpath:
+            st = cache.get(tpath)
+            per, cost = sum_days(st, self.cost_of)
+            row.update({
+                "title": st["title"], "prompt": st["prompt"], "model": st["model"],
+                "modelName": self.pretty_model(st["model"]), "branch": st["branch"],
+                "context": st["ctx"], "agentCalls": st["agents"],
+                "tokens": sum(tok_total(t) for t in per.values()),
+                "turns": sum(t[5] for t in per.values()),
+                "cost": round(cost, 4),
+                "models": sorted({self.pretty_model(m) for m in per}),
+            })
+            row["sub"], acts = self.subagent_info(cache, pdir, sid)
+            now = time.time()
+            row["spark"] = spark((st.get("act") or []) + acts, now)
+            row["rate"] = round(sum(row["spark"][-5:]) / 5)
+            row["mode"] = st.get("mode") or ""
+            if row["status"] == "busy":
+                row["doing"] = st.get("tool")
+            else:
+                # Claude Code sets status "waiting" while a permission, question
+                # or plan dialog is on screen ("idle" = the turn is over). The
+                # tool call itself reaches the transcript only after you answer,
+                # so the status is the signal and the transcript adds detail.
+                pend = st.get("pending")
+                if status == "waiting" or pend:
+                    call = dict(pend) if pend else {"tool": "", "detail": ""}
+                    call["id"] = (call.get("id") or "") + "@" + str(int(d.get("statusUpdatedAt") or 0))
+                    row["approval"] = call
+                    row["waitKind"] = ({"AskUserQuestion": "question", "ExitPlanMode": "plan"}.get(call.get("tool"))
+                                       or ("approval" if call.get("tool") else ("plan" if row["mode"] == "plan" else "input")))
+                else:
+                    row["waitKind"] = "idle"
+        return row
 
     def cmd_sessions(self):
         out(self.sessions_doc())
@@ -1020,6 +1059,7 @@ class Codex:
         self.sessions_dir = os.path.join(self.root, "sessions")
         self.cache = os.path.join(CACHE_ROOT, "codex")
         self._names = None
+        self._names_mtime = 0
 
     def cost_of(self, model, t) -> float:
         return 0.0
@@ -1034,7 +1074,13 @@ class Codex:
         return m
 
     def thread_names(self):
-        if self._names is None:
+        # Reread the index when Codex rewrites it (watch runs for hours).
+        try:
+            mtime = os.stat(os.path.join(self.root, "session_index.jsonl")).st_mtime
+        except OSError:
+            mtime = 0
+        if self._names is None or mtime != self._names_mtime:
+            self._names_mtime = mtime
             self._names = {}
             try:
                 with open(os.path.join(self.root, "session_index.jsonl"), encoding="utf-8") as f:
@@ -1285,10 +1331,11 @@ class Codex:
             pass
         return found
 
-    def sessions_doc(self):
+    def sessions_doc(self, cache=None):
         now = time.time()
         rows = []
-        cache = ScanCache(self)
+        owned = cache is None
+        cache = cache or ScanCache(self)
         try:
             procs = self.codex_processes()
             recent = []
@@ -1301,15 +1348,19 @@ class Codex:
                 paths = [p for p in self.open_rollouts(pr["pid"]) if p not in claimed]
                 if not paths:
                     # Codex may close its rollout between writes: match by folder,
-                    # the newest rollout started after the process.
+                    # the newest rollout written since the process started (a
+                    # resumed session appends to an older rollout, so mtime counts).
                     started = proc_start(pr["pid"])
                     for p in recent:
                         if p in claimed:
                             continue
+                        try:
+                            if started and os.stat(p).st_mtime < started - 5:
+                                continue
+                        except OSError:
+                            continue
                         st = cache.get(p)
                         if st.get("sub") or (st.get("cwd") or "") != pr["cwd"]:
-                            continue
-                        if started and iso_to_epoch(st.get("first")) < started - 5:
                             continue
                         paths = [p]
                         break
@@ -1317,39 +1368,48 @@ class Codex:
                     claimed.add(p)
                     matches.append((pr, p))
             for pr, path in matches:
-                st = cache.get(path)
-                if st.get("sub"):
-                    continue
-                pid = pr["pid"]
-                per, _ = sum_days(st, self.cost_of)
-                busy = bool(st.get("busy"))
-                since = iso_to_epoch(st.get("since")) or iso_to_epoch(st.get("first")) or proc_start(pid)
-                row = {
-                    "key": f"{pid}:{st.get('sid') or path}", "pid": pid, "sessionId": st.get("sid") or "",
-                    "cwd": st.get("cwd") or pr["cwd"], "project": project_name(st.get("cwd") or pr["cwd"]),
-                    "name": "", "kind": "", "status": "busy" if busy else "waiting", "rawStatus": "busy" if busy else "idle",
-                    "since": since, "startedAt": proc_start(pid), "version": st.get("version") or "",
-                    "chain": pid_chain(pid),
-                    "title": self.title_for(st), "prompt": st.get("prompt") or "", "model": st.get("model") or "",
-                    "modelName": self.pretty_model(st.get("model")), "branch": st.get("branch") or "",
-                    "context": st.get("ctx") or 0, "contextMax": st.get("ctxMax") or 0,
-                    "tokens": sum(tok_total(t) for t in per.values()), "cost": 0.0,
-                    "turns": st.get("turns") or 0, "agentCalls": st.get("agents") or 0,
-                    "models": sorted({self.pretty_model(m) for m in per}),
-                    "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
-                    "spark": spark(st.get("act") or [], now), "rate": 0,
-                    "doing": st.get("tool") if busy else None, "approval": None,
-                    "waitKind": "" if busy else "idle", "mode": st.get("mode") or "", "outdated": False,
-                }
-                row["rate"] = round(sum(row["spark"][-5:]) / 5)
-                rows.append(row)
+                try:
+                    row = self.session_row(cache, pr, path, now)
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    row = None  # one odd rollout must not hide the rest
+                if row:
+                    rows.append(row)
         finally:
-            cache.close()
+            if owned:
+                cache.close()
         installed = (read_json(os.path.join(self.cache, "version.json"), {}) or {}).get("result", {}).get("local", "")
         for r in rows:
             r["outdated"] = bool(installed and r["version"] and version_newer(installed, r["version"]))
         rows.sort(key=lambda r: (r["status"] != "waiting", r["since"] if r["status"] == "waiting" else -r["since"]))
         return {"ok": True, "now": now, "sessions": rows}
+
+    def session_row(self, cache, pr, path, now):
+        st = cache.get(path)
+        if st.get("sub"):
+            return None
+        pid = pr["pid"]
+        per, _ = sum_days(st, self.cost_of)
+        busy = bool(st.get("busy"))
+        since = iso_to_epoch(st.get("since")) or iso_to_epoch(st.get("first")) or proc_start(pid)
+        row = {
+            "key": f"{pid}:{st.get('sid') or path}", "pid": pid, "sessionId": st.get("sid") or "",
+            "cwd": st.get("cwd") or pr["cwd"], "project": project_name(st.get("cwd") or pr["cwd"]),
+            "name": "", "kind": "", "status": "busy" if busy else "waiting", "rawStatus": "busy" if busy else "idle",
+            "since": since, "startedAt": proc_start(pid), "version": st.get("version") or "",
+            "chain": pid_chain(pid),
+            "title": self.title_for(st), "prompt": st.get("prompt") or "", "model": st.get("model") or "",
+            "modelName": self.pretty_model(st.get("model")), "branch": st.get("branch") or "",
+            "context": st.get("ctx") or 0, "contextMax": st.get("ctxMax") or 0,
+            "tokens": sum(tok_total(t) for t in per.values()), "cost": 0.0,
+            "turns": st.get("turns") or 0, "agentCalls": st.get("agents") or 0,
+            "models": sorted({self.pretty_model(m) for m in per}),
+            "sub": {"running": 0, "done": 0, "tokens": 0, "cost": 0, "active": []},
+            "spark": spark(st.get("act") or [], now), "rate": 0,
+            "doing": st.get("tool") if busy else None, "approval": None,
+            "waitKind": "" if busy else "idle", "mode": st.get("mode") or "", "outdated": False,
+        }
+        row["rate"] = round(sum(row["spark"][-5:]) / 5)
+        return row
 
     def cmd_sessions(self):
         out(self.sessions_doc())
@@ -1507,26 +1567,31 @@ def cmd_watch(prov, interval_ms: int) -> None:
     tick = 0
     states = {}
     focused = 0
+    cache = LiveCache(prov)
     while True:
         now = time.time()
-        doc = prov.sessions_doc()
-        # The terminal you are looking at gets no card, only the sound. Ask
-        # X11 which window is active only when a session changed state.
-        seen = {r["key"]: r["status"] + (r.get("waitKind") or "") for r in doc.get("sessions") or []}
-        if any(states.get(k) != v for k, v in seen.items()):
-            focused = active_window_pid()
-        states = seen
-        doc["focusedPid"] = focused
-        docs = {"sessions": doc}
-        if tick % max(1, int(15 / interval)) == 0:
-            docs["jobs"] = prov.jobs_doc()
-        for kind, doc in docs.items():
-            key = without_now(doc)
+        try:
+            doc = prov.sessions_doc(cache)
+            cache.close()
+            # The terminal you are looking at gets no card, only the sound. Ask
+            # X11 which window is active only when a session changed state.
+            seen = {r["key"]: r["status"] + (r.get("waitKind") or "") for r in doc.get("sessions") or []}
+            if any(states.get(k) != v for k, v in seen.items()):
+                focused = active_window_pid()
+            states = seen
+            doc["focusedPid"] = focused
+            docs = {"sessions": doc}
+            if tick % max(1, int(15 / interval)) == 0:
+                docs["jobs"] = prov.jobs_doc()
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            docs = {}  # a bad poll is skipped; the stream goes on
+        for kind, d in docs.items():
+            key = without_now(d)
             if key != last[kind] or (kind == "sessions" and now - sent_at >= 30):
                 last[kind] = key
                 if kind == "sessions":
                     sent_at = now
-                sys.stdout.write(json.dumps({"kind": kind, **doc}, separators=(",", ":")) + "\n")
+                sys.stdout.write(json.dumps({"kind": kind, **d}, separators=(",", ":")) + "\n")
                 sys.stdout.flush()
         tick += 1
         time.sleep(interval)
@@ -1633,6 +1698,18 @@ def sound_file(name: str, kind: str) -> str:
     return "/usr/share/sounds/freedesktop/stereo/" + (n if re.search(r"\.(oga|ogg|wav)$", n) else n + ".oga")
 
 
+def cmd_prepare_sounds() -> None:
+    """Render every own tone ahead of time, so the first alert is not late."""
+    made = []
+    for voice in VOICES:
+        for kind in TUNES:
+            path = os.path.join(CACHE_ROOT, "sounds", f"{voice}-{kind}.wav")
+            if not os.path.exists(path):
+                render_tone(voice, kind, path)
+                made.append(os.path.basename(path))
+    out({"ok": True, "rendered": made})
+
+
 def cmd_play(kind: str, name: str, volume: str) -> None:
     path = sound_file(name, kind)
     if not path or not os.path.exists(path):
@@ -1656,7 +1733,7 @@ def cmd_play(kind: str, name: str, volume: str) -> None:
 
 PROVIDERS = {"claude": Claude, "codex": Codex}
 USAGE = ("usage: dwm-quickshell-agent-pulse claude|codex sessions|scan|usage|status|inventory|jobs|version|health\n"
-         "       dwm-quickshell-agent-pulse agent-pulse focus <pid>... | play <kind> <sound> <volume>")
+         "       dwm-quickshell-agent-pulse agent-pulse focus <pid>... | play <kind> <sound> <volume> | prepare-sounds")
 
 
 def main(argv):
@@ -1668,6 +1745,8 @@ def main(argv):
                 cmd_focus(argv[3:])
             elif cmd == "play" and len(argv) >= 6:
                 cmd_play(argv[3], argv[4], argv[5])
+            elif cmd == "prepare-sounds":
+                cmd_prepare_sounds()
             else:
                 out({"ok": False, "error": USAGE})
             return 0

@@ -140,6 +140,20 @@ class AgentPulseTest(unittest.TestCase):
         self.assertEqual(s["waitKind"], "approval")
         self.assertEqual(s["approval"]["tool"], "Bash")
 
+    def test_a_malformed_registry_file_hides_nothing_else(self):
+        self.claude_fixture("busy")
+        (self.home / ".claude" / "sessions" / "broken.json").write_text(json.dumps({"pid": "not-a-pid"}))
+        doc = self.m.Claude().sessions_doc()
+        self.assertEqual(len(doc["sessions"]), 1)
+
+    def test_watch_cache_matches_the_disk_cache(self):
+        self.claude_fixture("busy")
+        c = self.m.Claude()
+        live = c.sessions_doc(self.m.LiveCache(c))["sessions"][0]
+        disk = c.sessions_doc()["sessions"][0]
+        for key in ("tokens", "title", "doing", "context", "mode"):
+            self.assertEqual(live[key], disk[key], key)
+
     def test_claude_scan_jobs_health_inventory(self):
         sid = self.claude_fixture()
         c = self.m.Claude()
@@ -271,6 +285,24 @@ class AgentPulseTest(unittest.TestCase):
         self.assertEqual(s["context"], 1100)
         self.assertEqual(s["title"], "Fix flaky test")
 
+    def test_codex_resumed_session_matches_by_mtime(self):
+        # A resumed session appends to an older rollout started before the process.
+        _, path = self.codex_fixture(busy=True)
+        aged = []
+        for line in path.read_text().splitlines():
+            o = json.loads(line)
+            o["timestamp"] = iso(time.time() - 3 * 3600)
+            aged.append(json.dumps(o))
+        path.write_text("\n".join(aged) + "\n")
+        os.utime(path, (time.time() - 3 * 3600, time.time() - 3 * 3600))
+        child = self.stand_in_codex()
+        with path.open("a") as f:
+            f.write(json.dumps({"timestamp": iso(time.time()), "type": "event_msg",
+                                "payload": {"type": "task_started"}}) + "\n")
+        live = [s for s in self.m.Codex().sessions_doc()["sessions"] if s["pid"] == child.pid]
+        self.assertEqual(len(live), 1)
+        self.assertEqual(live[0]["status"], "busy")
+
     def test_codex_idle_session_waits(self):
         child = self.stand_in_codex()
         self.codex_fixture(busy=False)
@@ -351,6 +383,11 @@ class AgentPulseTest(unittest.TestCase):
         self.assertEqual(self.m.sound_file("none", "needs"), "")
         self.assertEqual(self.m.sound_file("bell", "needs"), "/usr/share/sounds/freedesktop/stereo/bell.oga")
         self.assertEqual(self.m.sound_file("../etc/passwd", "needs"), "")
+
+    def test_prepare_sounds_renders_every_tone(self):
+        doc = self.capture(self.m.cmd_prepare_sounds)
+        self.assertEqual(len(doc["rendered"]), 9)
+        self.assertEqual(self.capture(self.m.cmd_prepare_sounds)["rendered"], [])
 
     def test_unknown_commands_are_errors_not_crashes(self):
         res = subprocess.run([sys.executable, str(helper_path), "gemini", "sessions"], capture_output=True, text=True, timeout=10)

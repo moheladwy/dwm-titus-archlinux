@@ -134,7 +134,7 @@ Scope {
     property string copiedId: ""
 
     function open(provider) {
-        if (provider === "claude" || provider === "codex") currentId = provider;
+        if ((provider === "claude" || provider === "codex") && provider !== currentId) selectProvider(provider);
         visible = true;
     }
     function close() { visible = false; launcherOpen = false; }
@@ -184,8 +184,10 @@ Scope {
     // ~/.config/dwm-titus/agent-pulse.json: settings (missing keys keep defaults).
     // ~/.local/state/agent-pulse/{pins,alerts}.json: pins and the alert log.
     property bool stateReady: false
+    // Nothing here runs, and no file is created or watched, until Agent
+    // Pulse is switched on (or its panel is opened from IPC).
     Process {
-        running: true
+        running: root.active && !root.stateReady
         command: ["sh", "-c", "umask 077; mkdir -p -- \"$1\" \"$2\" && { [ -e \"$1/pins.json\" ] || printf '[]' > \"$1/pins.json\"; [ -e \"$1/alerts.json\" ] || printf '[]' > \"$1/alerts.json\"; [ -e \"$2/agent-pulse.json\" ] || printf '{}\\n' > \"$2/agent-pulse.json\"; }",
             "agent-pulse-state", root.stateDir, root.configDir]
         onExited: function(code) { root.stateReady = code === 0; }
@@ -359,6 +361,14 @@ Scope {
         if (v === "none" || v === "") return "None";
         return String(v).replace(/^.*\//, "").replace(/\.(oga|ogg|wav)$/, "").replace(/-/g, " ");
     }
+    // Render the tones once in the background, so the first alert is on time.
+    Process {
+        running: root.active && root.soundsOn && !root.soundsPrepared
+        command: Commands.helperCommand("dwm-quickshell-agent-pulse", "agent-pulse", ["prepare-sounds"], true)
+        onExited: root.soundsPrepared = true
+    }
+    property bool soundsPrepared: false
+
     function soundFor(kind) {
         return kind === "finished" ? soundFinished : kind === "warning" ? soundWarning : soundNeedsYou;
     }
