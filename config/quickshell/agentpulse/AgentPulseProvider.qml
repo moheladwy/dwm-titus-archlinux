@@ -41,8 +41,17 @@ Scope {
     // Who the CLI is signed in as: name, email, organization, role, plan.
     readonly property var account: health.account || ({})
     readonly property string accountEmail: account.email || ""
-    readonly property string accountLine: [account.name || "", account.email || "",
-        account.organization && account.organization !== account.name ? account.organization : ""]
+    // An organization named after the person or the email ("x@y.com's
+    // Organization") says nothing new, so it is left out.
+    readonly property string accountOrganization: {
+        const org = String(account.organization || "");
+        const email = String(account.email || "");
+        const name = String(account.name || "");
+        if (org === "" || org === name || (email !== "" && org.indexOf(email) >= 0) || (name !== "" && org.indexOf(name) === 0))
+            return "";
+        return org;
+    }
+    readonly property string accountLine: [account.name || "", account.email || "", accountOrganization]
         .filter(function(x) { return x !== ""; }).join("  \u00b7  ")
     property real loginWarnedAt: 0
     property var sessionTrack: ({})

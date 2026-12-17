@@ -806,7 +806,7 @@ ClickAwayPopup {
                                         : root.p.health.authMode === "apikey" ? " \u00b7 API key" : "")
                                 detail: !root.p.health.signedIn ? "run " + root.p.cli + " to sign in"
                                     : root.p.loginDaysLeft <= 0 ? "sign-in expired: run " + root.p.cli
-                                    : root.p.account.organization ? root.p.account.organization + (root.p.account.role ? " (" + root.p.account.role + ")" : "")
+                                    : root.p.accountOrganization ? root.p.accountOrganization + (root.p.account.role ? " (" + root.p.account.role + ")" : "")
                                         + (root.p.health.refreshExpiresAt ? " \u00b7 sign-in valid " + Model.duration(root.p.loginDaysLeft * 86400) + " more" : "")
                                     : root.p.health.refreshExpiresAt ? "token refreshes itself \u00b7 sign-in valid " + Model.duration(root.p.loginDaysLeft * 86400) + " more"
                                     : root.p.health.lastRefresh ? "token refreshes itself \u00b7 last refreshed " + Model.ago(root.p.health.lastRefresh, root.pulse.now)
