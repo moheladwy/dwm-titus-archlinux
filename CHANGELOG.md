@@ -14,6 +14,19 @@ the port.
 
 ### Added
 
+- Agent Pulse, an optional panel widget for Claude Code and Codex. Turn it on
+  in Bar Widgets or Settings > Appearance > Panel widgets (it is off by
+  default). The bar shows each agent's mark, its 5-hour limit and how many
+  sessions wait for you. The panel has a tab for each agent, and under each:
+  Live sessions (what each one is doing, approvals, model, tokens, context,
+  activity; click to jump to its terminal), Usage (limits with pace and a
+  forecast), Stats (today, 7 and 30 days, projects, models), History (search
+  and resume) and Setup (version, sign-in, sounds, plugins, skills and MCP
+  servers). When a session finishes or needs you, a card and a tone tell you.
+  Codex limits are read from Codex's own session logs, and Codex shows tokens,
+  not cost estimates. Settings live in `~/.config/dwm-titus/agent-pulse.json`;
+  `quickshell ipc ... call agentpulse toggle` opens the panel. Based on Claude
+  Pulse by iammhador (MIT).
 - Bar Widgets (Control Center) and Settings > Appearance > Panel widgets have a
   Notifications switch that shows or hides the notification bell. It is on by
   default; turning it off also closes the notification center if it is open.

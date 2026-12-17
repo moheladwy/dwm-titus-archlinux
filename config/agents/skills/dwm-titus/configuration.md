@@ -180,9 +180,17 @@ the wrong backlight; replace them with the `dwm-brightness` commands.
 ```sh
 dwm-panel-settings status
 dwm-panel-settings set bluetooth disabled   # workspaces|volume|bluetooth|network|power|
-                                            # keyboard-layout|notifications|calendar|weather
+                                            # keyboard-layout|notifications|calendar|weather|
+                                            # agent-pulse
 dwm-panel-settings reset
 ```
+
+`agent-pulse` (off by default) shows Claude Code and Codex sessions and plan
+limits. Its own settings are JSON in `~/.config/dwm-titus/agent-pulse.json`
+(for example `{"barWindow": "weekly", "sounds": false, "codexTab": false}`),
+or set one with
+`quickshell ipc --path "${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/shell.qml" call agentpulse setting barWindow weekly`.
+`call agentpulse toggle` opens its panel.
 
 The panel layout itself is Quickshell code in the managed
 `~/.config/quickshell/`. Do not edit it there; see "Source changes" below.
