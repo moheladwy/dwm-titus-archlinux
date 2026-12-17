@@ -5,22 +5,51 @@ import "PulseModel.js" as Model
 
 pragma ComponentBehavior: Bound
 
-// The panel widget: one pill per agent. Each shows the agent's mark,
-// coloured by usage, the limit on the bar and a badge with the sessions
-// waiting for you. The mark breathes while the agent works and shakes,
-// with a ripple, when a session finishes or needs you.
-// Left click opens the panel on that agent, right click jumps to the
-// session that has waited longest, middle click refreshes.
+// The panel widget. By default one pill with the Codex mark: the highest
+// limit on the bar across both agents and a badge with every session
+// waiting for you. With barStyle "split", one pill per agent, each with its
+// own mark. The mark breathes while an agent works and shakes, with a
+// ripple, when a session finishes or needs you.
+// Left click opens the panel (on the agent that needs you, if one does),
+// right click jumps to the session that has waited longest, middle click
+// refreshes.
 RowLayout {
     id: root
 
     required property var pulse
     signal openRequested(string provider)
 
+    readonly property bool split: String(pulse.setting("barStyle")).toLowerCase() === "split"
+
+    // Both agents summed up, with the same shape as a provider for the pill.
+    readonly property var combined: {
+        const list = pulse.providers;
+        let main = null;
+        let busy = 0, waiting = 0, approvals = 0, critical = false, incident = false, target = "";
+        for (let i = 0; i < list.length; i++) {
+            const p = list[i];
+            if (p.mainWin && (!main || p.mainWin.pct > main.pct)) main = p.mainWin;
+            busy += p.busy;
+            waiting += p.waiting;
+            approvals += p.approvals;
+            critical = critical || p.otherCritical;
+            incident = incident || p.incident;
+            if (!target && p.approvals > 0) target = p.provider;
+        }
+        for (let j = 0; !target && j < list.length; j++) if (list[j].waiting > 0) target = list[j].provider;
+        const codex = pulse.codex;
+        return {
+            provider: target || "", label: "Agents", combined: true, mainWin: main, busy: busy, waiting: waiting,
+            approvals: approvals, otherCritical: critical, incident: incident, accent: codex.accent,
+            urgentColor: codex.urgentColor, onAccent: codex.onAccent, radius: codex.radius,
+            markColor: function() { return codex.accent; }
+        };
+    }
+
     readonly property bool shown: pulse.widgetEnabled
         && (!pulse.contextual || pulse.sessionTotal > 0 || pulse.visible)
     property var hovers: ({})
-    readonly property string hoveredProvider: hovers.claude ? "claude" : hovers.codex ? "codex" : ""
+    readonly property string hoveredProvider: hovers.claude ? "claude" : hovers.codex ? "codex" : hovers.all ? "all" : ""
 
     visible: shown && pulse.providers.length > 0
     spacing: Theme.compactSpacing
@@ -37,26 +66,30 @@ RowLayout {
         if (p.usage.error) parts.push("usage: " + p.usage.error);
         return parts.join("  \u00b7  ");
     }
-    readonly property string tooltipText: tooltip(hoveredProvider === "" ? null : pulse.providerById(hoveredProvider))
+    readonly property string tooltipText: hoveredProvider === "" ? ""
+        : hoveredProvider === "all" ? pulse.providers.map(function(p) { return root.tooltip(p); }).join("   |   ")
+        : tooltip(pulse.providerById(hoveredProvider))
 
     Repeater {
-        model: root.pulse.providers
+        model: root.split ? root.pulse.providers : (root.pulse.providers.length ? [root.combined] : [])
 
         PanelPill {
             id: pill
 
             required property var modelData
             readonly property var p: modelData
+            readonly property bool isCombined: !!p.combined
+            readonly property string hoverKey: isCombined ? "all" : p.provider
 
-            objectName: "agentPulseIndicator-" + p.provider
+            objectName: isCombined ? "agentPulseIndicator" : "agentPulseIndicator-" + p.provider
             Layout.preferredWidth: face.implicitWidth + Theme.compactWidgetHorizontalPadding * 2
             Layout.preferredHeight: Theme.compactWidgetSize
-            active: root.pulse.visible && root.pulse.current === p
+            active: root.pulse.visible && (pill.isCombined || root.pulse.current === p)
             hovered: pillMouse.containsMouse
 
             Connections {
                 target: root.pulse
-                function onPulseRequested(provider) { if (provider === pill.p.provider) pulseAnim.restart(); }
+                function onPulseRequested(provider) { if (pill.isCombined || provider === pill.p.provider) pulseAnim.restart(); }
             }
 
             Row {
@@ -84,8 +117,9 @@ RowLayout {
                     PulseMark {
                         id: mark
                         anchors.verticalCenter: parent.verticalCenter
-                        kind: pill.p.provider
-                        size: Theme.scaledFontSize(14 * 1.05, 9)
+                        kind: pill.isCombined ? "codex" : pill.p.provider
+                        brand: pill.isCombined || (pill.p.provider === "codex" && !root.pulse.colorBar)
+                        size: Theme.scaledFontSize(14 * 1.15, 9)
                         tint: pill.p.markColor()
                         transform: Rotation { id: wobble; origin.x: mark.width / 2; origin.y: mark.height / 2; angle: 0 }
                         SequentialAnimation on opacity {
@@ -111,11 +145,13 @@ RowLayout {
 
                 UiText {
                     id: percent
-                    objectName: "agentPulsePercent-" + pill.p.provider
+                    objectName: "agentPulsePercent-" + (pill.isCombined ? "all" : pill.p.provider)
                     visible: root.pulse.showPercent && pill.p.mainWin !== null
                     anchors.verticalCenter: parent.verticalCenter
                     text: pill.p.mainWin ? Math.round(pill.p.mainWin.pct) + "%" : ""
-                    color: Theme.textStrong
+                    // One pill for both agents: the colour says how close the nearest limit is.
+                    color: pill.isCombined && root.pulse.colorBar && pill.p.mainWin && pill.p.mainWin.pct >= 75
+                        ? root.pulse.codex.gauge(pill.p.mainWin.pct) : Theme.textStrong
                     font.pixelSize: Theme.panelFontSize
                 }
 
@@ -129,7 +165,7 @@ RowLayout {
 
                     Text {
                         id: waitText
-                        objectName: "agentPulseWaiting-" + pill.p.provider
+                        objectName: "agentPulseWaiting-" + (pill.isCombined ? "all" : pill.p.provider)
                         anchors.centerIn: parent
                         textFormat: Text.PlainText
                         text: String(pill.p.waiting)
@@ -169,7 +205,7 @@ RowLayout {
                 acceptedButtons: Qt.LeftButton | Qt.RightButton | Qt.MiddleButton
                 onContainsMouseChanged: {
                     const next = Object.assign({}, root.hovers);
-                    next[pill.p.provider] = containsMouse;
+                    next[pill.hoverKey] = containsMouse;
                     root.hovers = next;
                 }
                 onClicked: function(mouse) {

@@ -31,6 +31,7 @@ Rectangle {
         anchors.leftMargin: Theme.scaledSize(10)
         anchors.verticalCenter: parent.verticalCenter
         kind: root.markKind
+        brand: root.markKind === "codex"
         size: root.ui ? root.ui.fBody : 13
         tint: root.ui ? root.ui.accent : "white"
     }

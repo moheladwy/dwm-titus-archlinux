@@ -134,6 +134,7 @@ ClickAwayPopup {
                                 anchors.verticalCenter: parent.verticalCenter
                                 kind: agentTab.modelData.provider
                                 size: root.p.fBody
+                                brand: agentTab.chosen && agentTab.modelData.provider === "codex"
                                 tint: agentTab.chosen ? agentTab.modelData.accent : root.p.dim
                             }
                             Text {
@@ -183,7 +184,7 @@ ClickAwayPopup {
                 spacing: root.p.sp(8)
                 z: 3
 
-                PulseMark { kind: root.p.provider; size: Math.round(root.p.fTitle * 1.1); tint: root.p.accent }
+                PulseMark { kind: root.p.provider; size: Math.round(root.p.fTitle * 1.1); brand: root.p.provider === "codex"; tint: root.p.accent }
                 Text {
                     textFormat: Text.PlainText
                     text: root.p.label

@@ -13,7 +13,8 @@ its own tab. The license and attribution are in
   target.
 - `AgentPulseProvider.qml`: one instance per agent (Claude, Codex): its data,
   palette, helper processes and alert detection.
-- `AgentPulseBarItem.qml`: one pill per agent in `DwmPanel`.
+- `AgentPulseBarItem.qml`: the bar pill in `DwmPanel`, left of the
+  notification bell (one pill with the Codex mark, or one per agent).
 - `AgentPulseWindow.qml`: the panel (agent tabs, header, summary strip,
   launcher, Live / Usage / Stats / History / Setup, alert log).
 - `AgentPulseCards.qml`: alert cards under the panel.
@@ -64,7 +65,8 @@ The Setup tab writes the sound keys.
 | Key | Default | Meaning |
 |---|---|---|
 | `colorScheme` | `agent` | `agent`: each agent's palette (Claude coral, Codex green); `theme`: the desktop theme |
-| `claudeTab`, `codexTab` | `true` | Show the agent's tab and pill |
+| `barStyle` | `single` | `single`: one pill with the Codex mark, the highest limit and every waiting session; `split`: one pill per agent |
+| `claudeTab`, `codexTab` | `true` | Show the agent's tab (and its pill with `split`) |
 | `barWindow` | `session` | Limit on the bar: `session` or `weekly` |
 | `showPercent` | `true` | Percentage next to the mark |
 | `showWaitingCount` | `true` | Badge with sessions waiting |

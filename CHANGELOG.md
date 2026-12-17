@@ -16,8 +16,9 @@ the port.
 
 - Agent Pulse, an optional panel widget for Claude Code and Codex. Turn it on
   in Bar Widgets or Settings > Appearance > Panel widgets (it is off by
-  default). The bar shows each agent's mark, its 5-hour limit and how many
-  sessions wait for you. The panel has a tab for each agent, and under each:
+  default). Its pill, left of the notification bell, shows the Codex mark, the
+  highest 5-hour limit of the two agents and how many sessions wait for you
+  (`"barStyle": "split"` gives each agent its own pill). The panel has a tab for each agent, and under each:
   Live sessions (what each one is doing, approvals, model, tokens, context,
   activity; click to jump to its terminal), Usage (limits with pace and a
   forecast), Stats (today, 7 and 30 days, projects, models), History (search

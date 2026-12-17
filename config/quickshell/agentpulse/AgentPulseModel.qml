@@ -35,7 +35,7 @@ Scope {
     // ---------------------------------------------------------------- settings
 
     readonly property var defaults: ({
-        colorScheme: "agent", barWindow: "session", showPercent: true, showWaitingCount: true,
+        colorScheme: "agent", barStyle: "single", barWindow: "session", showPercent: true, showWaitingCount: true,
         pulse: true, colorBar: true, contextual: false, pollMs: 1500, usageIntervalSec: 300,
         alertWaiting: true, waitingDelaySec: 10, finishedAfterSec: 120, alertLimits: true,
         statusCheck: true, costEstimates: true, sounds: true, soundFinished: "pulse",

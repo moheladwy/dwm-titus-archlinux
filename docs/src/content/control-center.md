@@ -71,12 +71,14 @@ real output volume, including values above 100%, while volume sliders set
 ## Agent Pulse
 
 Agent Pulse shows Claude Code and Codex in the panel. Turn it on in Bar Widgets
-or Settings > Appearance > Panel widgets. Each agent gets a pill: its mark,
-coloured by usage, the 5-hour limit (or the weekly one), and a badge with the
-sessions waiting for you (red while one waits for an approval). The mark
-breathes while the agent works and shakes when a session finishes or needs
-you. Left click opens the panel on that agent, right click jumps to the
-session that has waited longest, and middle click refreshes.
+or Settings > Appearance > Panel widgets. Its pill sits left of the
+notification bell: the Codex mark, the highest 5-hour limit (or weekly one)
+of the two agents, and a badge with every session waiting for you (red while
+one waits for an approval). The mark breathes while an agent works and shakes
+when a session finishes or needs you. Left click opens the panel (on the agent
+that needs you, if one does), right click jumps to the session that has
+waited longest, and middle click refreshes. Set `"barStyle": "split"` for one
+pill per agent, each with its own mark.
 
 The panel has a tab for each agent. Under each, a summary strip shows the
 session ring, time to the reset with your pace, the weekly limit, today's
