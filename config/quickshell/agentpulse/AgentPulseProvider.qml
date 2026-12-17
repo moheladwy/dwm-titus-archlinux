@@ -37,7 +37,13 @@ Scope {
     property var jobs: []
     property var jobState: null
     property var version: ({ local: "", latest: "", update: false, install: "user" })
-    property var health: ({ signedIn: true, tokenExpiresAt: 0, refreshExpiresAt: 0, mcpNeedsAuth: [] })
+    property var health: ({ signedIn: true, tokenExpiresAt: 0, refreshExpiresAt: 0, mcpNeedsAuth: [], account: {} })
+    // Who the CLI is signed in as: name, email, organization, role, plan.
+    readonly property var account: health.account || ({})
+    readonly property string accountEmail: account.email || ""
+    readonly property string accountLine: [account.name || "", account.email || "",
+        account.organization && account.organization !== account.name ? account.organization : ""]
+        .filter(function(x) { return x !== ""; }).join("  \u00b7  ")
     property real loginWarnedAt: 0
     property var sessionTrack: ({})
     property var limitState: ({})

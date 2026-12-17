@@ -18,17 +18,17 @@ the port.
   in Bar Widgets or Settings > Appearance > Panel widgets (it is off by
   default). Its pill, left of the notification bell, shows the Codex mark, how
   much is left of the closest 5-hour limit of the two agents and how many
-  sessions wait for you
-  (`"barStyle": "split"` gives each agent its own pill). The panel has a tab for each agent, and under each:
-  Live sessions (what each one is doing, approvals, model, tokens, context,
-  activity; click to jump to its terminal), Usage (limits with pace and a
-  forecast), Stats (today, 7 and 30 days, projects, models), History (search
-  and resume) and Setup (version, sign-in, sounds, plugins, skills and MCP
-  servers). When a session finishes or needs you, a card and a tone tell you.
-  Codex limits are read from Codex's own session logs, and Codex shows tokens,
-  not cost estimates. Settings live in `~/.config/dwm-titus/agent-pulse.json`;
-  `quickshell ipc ... call agentpulse toggle` opens the panel. Based on Claude
-  Pulse by iammhador (MIT).
+  sessions wait for you (`"barStyle": "split"` gives each agent its own pill).
+  The panel has a tab for each agent, showing the account the CLI is signed in
+  as, and under each: Live sessions (what each one is doing, approvals, model,
+  tokens, context, activity; click to jump to its terminal), Usage (limits
+  with pace and a forecast), Stats (today, 7 and 30 days, projects, models),
+  History (search and resume) and Setup (version, sign-in, sounds, plugins,
+  skills and MCP servers). When a session finishes or needs you, a card and a
+  tone tell you. Codex limits are read from Codex's own session logs, and
+  Codex shows tokens, not cost estimates. Settings live in
+  `~/.config/dwm-titus/agent-pulse.json`; `quickshell ipc ... call agentpulse
+  toggle` opens the panel. Based on Claude Pulse by iammhador (MIT).
 - Bar Widgets (Control Center) and Settings > Appearance > Panel widgets have a
   Notifications switch that shows or hides the notification bell. It is on by
   default; turning it off also closes the notification center if it is open.

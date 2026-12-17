@@ -38,6 +38,7 @@ prints only when something changed, so there is no process launch per poll.
 | Stats, history | `~/.claude/projects/**/*.jsonl` | `~/.codex/sessions/**/rollout-*.jsonl`, names from `session_index.jsonl` |
 | Cost | API-equivalent estimate | not shown (tokens only) |
 | Health | `.credentials.json` expiry dates, `mcp-needs-auth-cache.json` | `auth.json` mode and token expiry claim |
+| Account | `~/.claude.json` `oauthAccount`: name, email, organization, role | id token claims: name, email, organization, plan |
 | Setup | plugins, `~/.claude/skills`, MCP servers | `config.toml` plugins and MCP servers, `~/.codex/skills` |
 | Status page | status.claude.com | status.openai.com |
 | Resume | `claude --resume <id>` | `codex resume <id>` |

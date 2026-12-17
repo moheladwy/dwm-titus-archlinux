@@ -110,6 +110,9 @@ class AgentPulseTest(unittest.TestCase):
             "accessToken": "secret-token", "expiresAt": int((self.now + 3600) * 1000),
             "refreshTokenExpiresAt": int((self.now + 10 * 86400) * 1000), "subscriptionType": "max"}}))
         (root / "mcp-needs-auth-cache.json").write_text(json.dumps({"plugin:figma:figma": {"timestamp": 1}}))
+        (self.home / ".claude.json").write_text(json.dumps({"oauthAccount": {
+            "displayName": "Dana", "emailAddress": "dana@example.invalid", "organizationName": "Example Org",
+            "organizationRole": "admin", "planDisplayName": "Max"}}))
         (root / "skills" / "deploy").mkdir(parents=True)
         (root / "skills" / "deploy" / "SKILL.md").write_text("---\nname: deploy\ndescription: Ship it\n---\nbody\n")
         return sid
@@ -171,6 +174,8 @@ class AgentPulseTest(unittest.TestCase):
         self.assertTrue(health["signedIn"])
         self.assertEqual(health["plan"], "max")
         self.assertEqual(health["mcpNeedsAuth"][0]["name"], "figma")
+        self.assertEqual(health["account"], {"name": "Dana", "email": "dana@example.invalid",
+                                             "organization": "Example Org", "role": "admin", "plan": "Max"})
         self.assertNotIn("secret-token", json.dumps(health))
         inv = self.capture(c.cmd_inventory)
         self.assertEqual(inv["skills"][0]["name"], "deploy")
@@ -240,7 +245,9 @@ class AgentPulseTest(unittest.TestCase):
         (root / "session_index.jsonl").write_text(json.dumps({"id": sid, "thread_name": "Fix flaky test"}) + "\n")
         (root / "auth.json").write_text(json.dumps({"auth_mode": "chatgpt", "last_refresh": iso(self.now - 3600),
             "tokens": {"access_token": jwt({"exp": int(self.now + 600)}),
-                       "id_token": jwt({"https://api.openai.com/auth": {"chatgpt_plan_type": "plus"}})}}))
+                       "id_token": jwt({"email": "sam@example.invalid", "name": "Sam", "auth_provider": "google",
+                                        "https://api.openai.com/auth": {"chatgpt_plan_type": "plus",
+                                        "organizations": [{"title": "Personal", "role": "owner", "is_default": True}]}})}}))
         (root / "config.toml").write_text('[mcp_servers.github]\nurl = "https://example.invalid"\n'
                                           '[mcp_servers.local]\ncommand = "node"\nenabled = false\n'
                                           '[plugins."figma@official"]\nenabled = true\n')
@@ -338,6 +345,11 @@ class AgentPulseTest(unittest.TestCase):
         self.assertTrue(health["signedIn"])
         self.assertEqual(health["plan"], "plus")
         self.assertEqual(health["authMode"], "chatgpt")
+        self.assertEqual(health["account"]["email"], "sam@example.invalid")
+        self.assertEqual(health["account"]["name"], "Sam")
+        self.assertEqual(health["account"]["organization"], "Personal")
+        self.assertEqual(health["account"]["plan"], "Plus")
+        self.assertEqual(health["account"]["provider"], "google")
         self.assertNotIn("access_token", json.dumps(health))
         inv = self.capture(c.cmd_inventory)
         self.assertEqual({m["name"]: m["enabled"] for m in inv["mcp"]}, {"github": True, "local": False})

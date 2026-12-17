@@ -80,7 +80,9 @@ that needs you, if one does), right click jumps to the session that has
 waited longest, and middle click refreshes. Set `"barStyle": "split"` for one
 pill per agent, each with its own mark.
 
-The panel has a tab for each agent. Under each, a summary strip shows the
+The panel has a tab for each agent. Under each agent's name is the account its
+CLI is signed in as (name, email, and organization); the bar tooltip and the
+Setup sign-in line show it too. Under that, a summary strip shows the
 session ring, time to the reset with your pace, the weekly limit, today's
 spend (Claude) or tokens (Codex), and sessions waiting. Then five tabs:
 

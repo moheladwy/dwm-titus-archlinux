@@ -884,6 +884,19 @@ class Claude:
     def credentials(self):
         return (read_json(os.path.join(self.root, ".credentials.json"), {}) or {}).get("claudeAiOauth") or {}
 
+    def account(self):
+        """Who Claude Code is signed in as, from its own config (no token)."""
+        cfg_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        cfg_path = os.path.join(cfg_dir, ".claude.json") if cfg_dir else os.path.join(HOME, ".claude.json")
+        acct = (read_json(cfg_path, {}) or {}).get("oauthAccount") or {}
+        if not isinstance(acct, dict):
+            acct = {}
+        return {"name": clip(acct.get("displayName") or acct.get("fullName"), 80),
+                "email": clip(acct.get("emailAddress"), 120),
+                "organization": clip(acct.get("organizationName"), 80),
+                "role": clip(acct.get("organizationRole") or acct.get("workspaceRole"), 40),
+                "plan": clip(acct.get("planDisplayName"), 40)}
+
     def cmd_health(self):
         creds = self.credentials()
         auth = read_json(os.path.join(self.root, "mcp-needs-auth-cache.json"), {}) or {}
@@ -897,6 +910,7 @@ class Claude:
             "tokenExpiresAt": (creds.get("expiresAt") or 0) / 1000,
             "refreshExpiresAt": (creds.get("refreshTokenExpiresAt") or 0) / 1000,
             "plan": str(creds.get("subscriptionType") or ""), "mcpNeedsAuth": mcp,
+            "account": self.account(),
         })
 
     def cmd_scan(self):
@@ -1442,6 +1456,20 @@ class Codex:
         info = claims.get("https://api.openai.com/auth") or {}
         return str(info.get("chatgpt_plan_type") or "")
 
+    def account(self, auth=None):
+        """Who Codex is signed in as, from the id token's claims (the token never leaves)."""
+        auth = auth if auth is not None else self.auth()
+        claims = self.jwt_claims((auth.get("tokens") or {}).get("id_token") or "")
+        info = claims.get("https://api.openai.com/auth") or {}
+        orgs = info.get("organizations") if isinstance(info.get("organizations"), list) else []
+        org = next((o for o in orgs if isinstance(o, dict) and o.get("is_default")), orgs[0] if orgs else {})
+        org = org if isinstance(org, dict) else {}
+        plan = str(info.get("chatgpt_plan_type") or "")
+        return {"name": clip(claims.get("name"), 80), "email": clip(claims.get("email"), 120),
+                "organization": clip(org.get("title"), 80), "role": clip(org.get("role"), 40),
+                "plan": plan.capitalize() if plan else ("API key" if auth.get("OPENAI_API_KEY") else ""),
+                "provider": clip(claims.get("auth_provider"), 40)}
+
     def cmd_health(self):
         auth = self.auth()
         tokens = auth.get("tokens") or {}
@@ -1456,6 +1484,7 @@ class Codex:
             # the CLI has not run, not that sign-in ends, so no hard expiry here.
             "refreshExpiresAt": 0, "lastRefresh": last_refresh,
             "plan": self.plan_of(auth), "mcpNeedsAuth": [],
+            "account": self.account(auth),
         })
 
     def cmd_scan(self):

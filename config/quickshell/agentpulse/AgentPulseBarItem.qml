@@ -56,7 +56,7 @@ RowLayout {
 
     function tooltip(p) {
         if (!p) return "";
-        const parts = [p.label];
+        const parts = [p.label + (p.accountEmail ? " (" + p.accountEmail + ")" : "")];
         const w = p.mainWin;
         if (w) parts.push(w.label + " " + root.pulse.limitText(w.pct) + (w.resetsAt ? ", resets in " + Model.duration(w.resetsAt - root.pulse.now) : ""));
         if (p.bw.worst && p.bw.worst.pct >= 90) parts.push(p.bw.worst.label + " " + root.pulse.limitText(p.bw.worst.pct));

@@ -70,7 +70,8 @@ def demo(provider, sessions, pct):
         "inventory": {"ok": True, "plugins": [], "skills": [], "mcp": []},
         "version": {"ok": True, "local": "1.0.0", "latest": "1.0.0", "update": False, "install": "user"},
         "health": {"ok": True, "now": now, "signedIn": True, "tokenExpiresAt": now + 3600, "refreshExpiresAt": now + 9 * 86400,
-                   "plan": "max", "mcpNeedsAuth": []},
+                   "plan": "max", "mcpNeedsAuth": [],
+                   "account": {"name": provider.title(), "email": provider + "@example.invalid", "organization": "", "role": "", "plan": ""}},
     }
 
 
@@ -114,6 +115,7 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
                 claudeSessions: agentPulseModel.claude.sessions.length, codexSessions: agentPulseModel.codex.sessions.length,
                 claudeWaiting: agentPulseModel.claude.waiting, claudeApprovals: agentPulseModel.claude.approvals,
                 codexUsage: agentPulseModel.codex.mainWin ? agentPulseModel.codex.mainWin.pct : -1,
+                claudeAccount: agentPulseModel.claude.accountLine, codexAccount: agentPulseModel.codex.accountLine,
                 claudeStats: agentPulseModel.claude.stats !== null, codexCosts: agentPulseModel.codex.showCost,
                 cards: agentPulseModel.cards.length, alerts: agentPulseModel.alertLog.length,
                 unread: agentPulseModel.unreadAlerts, launcher: agentPulseModel.launcherOpen,
@@ -155,6 +157,8 @@ with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as directory:
             assert s["claudeWaiting"] == 1 and s["claudeApprovals"] == 1, s
             wait(lambda: state()["codexUsage"] == 49, "Codex usage did not load")
             assert s["codexCosts"] is False, "Codex must not show cost estimates"
+            wait(lambda: state()["claudeAccount"] == "Claude  \u00b7  claude@example.invalid"
+                 and state()["codexAccount"] == "Codex  \u00b7  codex@example.invalid", "Accounts did not load")
             assert ipc("agentpulse", "waitingCount").stdout.strip() == "1"
             status = ipc("agentpulse", "status").stdout
             assert "claude\twaiting\tatlas-api" in status and "codex\tbusy\tacme-storefront" in status, status

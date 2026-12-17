@@ -249,6 +249,45 @@ ClickAwayPopup {
                 }
             }
 
+            // ---- account: who this CLI is signed in as --------------------------
+            RowLayout {
+                objectName: "agentPulseAccount"
+                Layout.fillWidth: true
+                Layout.topMargin: -root.p.sp(6)
+                spacing: root.p.sp(6)
+                visible: root.p.accountLine !== "" || !root.p.health.signedIn
+                Text {
+                    textFormat: Text.PlainText
+                    text: "\u{f0004}"
+                    color: root.p.health.signedIn ? root.p.dim : root.p.urgentColor
+                    font.family: root.p.fontFamily
+                    font.pixelSize: root.p.fCaption
+                }
+                Text {
+                    Layout.fillWidth: true
+                    textFormat: Text.PlainText
+                    text: root.p.health.signedIn ? root.p.accountLine : "Not signed in: run " + root.p.cli
+                    color: root.p.health.signedIn ? root.p.dim : root.p.urgentColor
+                    font.family: root.p.fontFamily
+                    font.pixelSize: root.p.fCaption
+                    elide: Text.ElideRight
+                }
+                PulseTag {
+                    ui: root.p
+                    visible: (root.p.account.role || "") !== ""
+                    label: root.p.account.role || ""
+                    tint: root.p.dim
+                }
+                PulseRowAction {
+                    ui: root.p
+                    visible: root.p.accountEmail !== ""
+                    glyph: "\u{f018f}"
+                    hint: "Copy email"
+                    done: root.pulse.copiedId === root.p.accountEmail
+                    onClicked: root.pulse.copyText(root.p.accountEmail)
+                }
+            }
+
             // ---- hero ---------------------------------------------------------
             RowLayout {
                 Layout.fillWidth: true
@@ -763,10 +802,12 @@ ClickAwayPopup {
                                 glyph: "\u{f0306}"
                                 level: !root.p.health.signedIn || root.p.loginDaysLeft <= 0 ? "bad" : root.p.loginDaysLeft < 3 ? "warn" : "ok"
                                 label: !root.p.health.signedIn ? "Not signed in"
-                                    : "Signed in" + (root.p.health.plan ? " \u00b7 " + root.p.health.plan.charAt(0).toUpperCase() + root.p.health.plan.slice(1)
+                                    : "Signed in" + (root.p.accountEmail ? " as " + root.p.accountEmail : "") + (root.p.health.plan ? " \u00b7 " + root.p.health.plan.charAt(0).toUpperCase() + root.p.health.plan.slice(1)
                                         : root.p.health.authMode === "apikey" ? " \u00b7 API key" : "")
                                 detail: !root.p.health.signedIn ? "run " + root.p.cli + " to sign in"
                                     : root.p.loginDaysLeft <= 0 ? "sign-in expired: run " + root.p.cli
+                                    : root.p.account.organization ? root.p.account.organization + (root.p.account.role ? " (" + root.p.account.role + ")" : "")
+                                        + (root.p.health.refreshExpiresAt ? " \u00b7 sign-in valid " + Model.duration(root.p.loginDaysLeft * 86400) + " more" : "")
                                     : root.p.health.refreshExpiresAt ? "token refreshes itself \u00b7 sign-in valid " + Model.duration(root.p.loginDaysLeft * 86400) + " more"
                                     : root.p.health.lastRefresh ? "token refreshes itself \u00b7 last refreshed " + Model.ago(root.p.health.lastRefresh, root.pulse.now)
                                     : "token refreshes itself"
