@@ -334,7 +334,7 @@ ClickAwayPopup {
                     spacing: 2
 
                     Repeater {
-                        model: ["Volume", "Bluetooth", "Network", "Power", "Keyboard layout", "Notifications", "Workspaces", "Calendar", "Weather"]
+                        model: ["Volume", "Bluetooth", "Network", "Power", "Keyboard layout", "Notifications", "Workspaces", "Calendar", "Weather", "Agent Pulse"]
 
                         delegate: MenuRow {
                             required property string modelData

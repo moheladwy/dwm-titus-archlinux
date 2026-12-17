@@ -139,6 +139,11 @@ keys = [
   # Uncomment to switch to the next layout (i=-1 for the previous one).
   # { mod="SUPER ALT",        key="k",       desc="Next keyboard layout",    func="cyclelayout", i=1 },
 
+  # ── Agent Pulse (Claude Code and Codex) ──────────────────────────────────────
+  # Uncomment to open the panel, and to jump to the next session waiting for you.
+  # { mod="SUPER ALT",        key="c",       desc="Agent Pulse",             func="spawn",       cmd="quickshell ipc --path \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/shell.qml\" call agentpulse toggle" },
+  # { mod="SUPER ALT",        key="j",       desc="Next agent waiting",      func="spawn",       cmd="quickshell ipc --path \"${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/shell.qml\" call agentpulse cycleWaiting" },
+
 ]
 
 # ── TAG BINDINGS ──────────────────────────────────────────────────────────────
