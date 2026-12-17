@@ -46,6 +46,7 @@ INSTALL_COMMANDS = dwm-clipboard-observer \
 	scripts/dwm-update-center \
 	scripts/dwm-update-center-terminal \
 	scripts/dwm-update-center-settings \
+	scripts/dwm-quickshell-agent-pulse \
 	scripts/dwm-quickshell-launcher \
 	scripts/dwm-quickshell-controls \
 	scripts/dwm-quickshell-controlcenter \
@@ -564,6 +565,14 @@ check-clipboard: dwm-clipboard-observer
 	python3 tests/test-clipboard-migration.py
 	python3 tests/test-clipboard-runtime.py
 	python3 tests/test-clipboard-end-to-end.py
+check-agent-pulse: all
+	$(call run_managed_test,python3 tests/test-agent-pulse.py)
+	@if command -v node >/dev/null 2>&1; then \
+		node tests/test-agent-pulse-model.js; \
+	else \
+		printf 'Agent Pulse model: SKIP (node is not installed)\n'; \
+	fi
+	$(call run_managed_test,dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/test-agent-pulse-xvfb.py)
 check-calendar-weather: all
 	$(call run_managed_test,python3 tests/test-weather.py)
 	$(call run_managed_test,dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" python3 tests/test-calendar-weather.py)
@@ -956,6 +965,7 @@ check: check-picom check-picom-xvfb
 	$(MAKE) check-quickshell-panel-menus
 	$(MAKE) check-quickshell-panel-settings
 	$(MAKE) check-calendar-weather
+	$(MAKE) check-agent-pulse
 	$(MAKE) check-update-center-settings
 	$(MAKE) check-update-center
 	$(MAKE) check-update-center-terminal
@@ -1013,7 +1023,7 @@ check: check-picom check-picom-xvfb
 
 .PHONY: check-ai-assist check-ai-assist-xvfb check-notification-actions-xvfb check-notification-center-xvfb
 
-.PHONY: check-calendar-weather
+.PHONY: check-calendar-weather check-agent-pulse
 .PHONY: check-titlebars
 .PHONY: check-layout-settings
 .PHONY: check-window-overview

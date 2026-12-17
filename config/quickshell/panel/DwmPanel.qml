@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import Quickshell
+import qs.agentpulse
 import qs.core
 
 pragma ComponentBehavior: Bound
@@ -45,6 +46,7 @@ PanelWindow {
     required property var powerModel
     required property var powerMenuModel
     required property var notificationModel
+    required property var agentPulseModel
     required property bool primaryPanel
 
     implicitHeight: Theme.panelHeight
@@ -280,6 +282,12 @@ PanelWindow {
                     Loader {
                         active: root.primaryPanel
                         sourceComponent: TrayArea { runningApps: root.state.runningApps }
+                    }
+
+                    AgentPulseBarItem {
+                        id: agentPulseItem
+                        pulse: root.agentPulseModel
+                        onOpenRequested: provider => root.popupRequested(root, "agentpulse:" + provider)
                     }
 
                     PanelPill {
@@ -551,6 +559,15 @@ PanelWindow {
         anchorWindow: root
         anchorItem: batteryPill
         label: root.powerModel.batteryPercent.toString() + "% - " + root.powerModel.batteryStatus
+        anchorY: Theme.panelHeight
+        rightAligned: true
+    }
+
+    PanelTooltip {
+        visible: agentPulseItem.visible && agentPulseItem.hoveredProvider !== "" && !root.agentPulseModel.visible
+        anchorWindow: root
+        anchorItem: agentPulseItem
+        label: agentPulseItem.tooltipText
         anchorY: Theme.panelHeight
         rightAligned: true
     }

@@ -27,7 +27,8 @@ Scope {
         "keyboard-layout": true,
         "notifications": true,
         "calendar": false,
-        "weather": false
+        "weather": false,
+        "agent-pulse": false
     })
     property var optionValues: ({
         "clock-seconds": false
@@ -47,7 +48,8 @@ Scope {
         { "id": "keyboard-layout", "label": "Keyboard layout" },
         { "id": "notifications", "label": "Notifications" },
         { "id": "calendar", "label": "Calendar" },
-        { "id": "weather", "label": "Weather" }
+        { "id": "weather", "label": "Weather" },
+        { "id": "agent-pulse", "label": "Agent Pulse" }
     ]
     readonly property var options: [
         { "id": "clock-seconds", "label": "Clock: show seconds" }
@@ -56,7 +58,7 @@ Scope {
     function validWidget(id) {
         return id === "workspaces" || id === "volume" || id === "bluetooth"
             || id === "network" || id === "power" || id === "keyboard-layout" || id === "notifications"
-            || id === "calendar" || id === "weather";
+            || id === "calendar" || id === "weather" || id === "agent-pulse";
     }
 
     function widgetEnabled(id) {
@@ -81,7 +83,8 @@ Scope {
             "keyboard-layout": true,
             "notifications": true,
             "calendar": false,
-            "weather": false
+            "weather": false,
+            "agent-pulse": false
         });
         root.optionValues = ({
             "clock-seconds": false
@@ -124,6 +127,7 @@ Scope {
         if (parsed.notifications === undefined) parsed.notifications = true;
         if (parsed.calendar === undefined) parsed.calendar = false;
         if (parsed.weather === undefined) parsed.weather = false;
+        if (parsed["agent-pulse"] === undefined) parsed["agent-pulse"] = false;
         for (const widget of root.widgets) {
             if (parsed[widget.id] === undefined) return;
         }

@@ -62,10 +62,65 @@ controls; its **Show all widgets** button turns every widget back on and
 leaves the clock seconds setting as it is. The redesigned panel retains the
 active-window title, status segments, and system tray, and shows all nine dwm
 tags (workspaces). Hovering icon-only panel controls displays a text tooltip.
-After a panel restart, the tray runs `dwm-quickshell-tray resync` once to
+The optional Calendar, Weather, and Agent Pulse widgets are off by default;
+see [Agent Pulse](#agent-pulse) below. After a panel restart, the tray runs `dwm-quickshell-tray resync` once to
 re-register icons that applications still publish. The volume widget shows the
 real output volume, including values above 100%, while volume sliders set
 0-100%.
+
+## Agent Pulse
+
+Agent Pulse shows Claude Code and Codex in the panel. Turn it on in Bar Widgets
+or Settings > Appearance > Panel widgets. Its pill sits left of the
+notification bell: the Codex mark, how much is left of the closest 5-hour
+limit (or weekly one) of the two agents, and a badge with every session waiting for you (red while
+one waits for an approval). The mark breathes while an agent works and shakes
+when a session finishes or needs you. Left click opens the panel (on the agent
+that needs you, if one does), right click jumps to the session that has
+waited longest, and middle click refreshes. Set `"barStyle": "split"` for one
+pill per agent, each with its own mark.
+
+The panel has a tab for each agent. Under each agent's name is the account its
+CLI is signed in as (name, email, and organization); the bar tooltip and the
+Setup sign-in line show it too. Under that, a summary strip shows the
+session ring, time to the reset with your pace, the weekly limit, today's
+spend (Claude) or tokens (Codex), and sessions waiting. Then five tabs:
+
+- **Live**: every running session, waiting ones first, with what it is doing
+  now, the model, permission mode, branch, tokens, cost (Claude), context and
+  the last 30 minutes of activity. Click a row to jump to its terminal; hover
+  for copy ID, open folder, open in editor, pin, and new session.
+- **Usage**: each limit as a meter of what is left, with an even-pace mark,
+  the pace, a forecast, and the time to reset. Limits everywhere read as what
+  is left; set `"showRemaining": false` to show what is used instead.
+- **Stats**: today, 7 days and 30 days, a 7-day chart, projects, and models.
+- **History**: search the last 30 days and resume a session in a terminal.
+- **Setup**: CLI version, sign-in, alert sounds, plugins, skills and MCP
+  servers.
+
+Keys in the panel: `1`-`5` and Tab switch tabs, `[` and `]` switch agents,
+arrows and Enter pick a session, `n` opens the prompt launcher, `r` refreshes,
+`/` searches history, and Escape closes. Alerts appear as cards under the
+panel and in the bell's log (`~/.local/state/agent-pulse/alerts.json`).
+
+Agent Pulse reads `~/.claude` and `~/.codex` and never changes them. Claude
+limits come from Anthropic's usage endpoint at most every 5 minutes, with
+the token Claude Code stores; Codex limits come from the same account endpoint
+Codex's `/status` uses, every 2 minutes, with the token Codex stores (they are
+shared with ChatGPT). If that cannot be reached, the panel shows Codex's last
+local record and says so. Codex has no cost estimates,
+and its sessions show as working or waiting (Codex does not record approval
+prompts). Settings are in `~/.config/dwm-titus/agent-pulse.json`, for example
+`{"barWindow": "weekly", "codexTab": false}`; the keys are listed in
+`docs/AGENT-PULSE.md`. From a terminal:
+
+```sh
+qs_ipc() { quickshell ipc --path "${XDG_CONFIG_HOME:-$HOME/.config}/quickshell/shell.qml" call agentpulse "$@"; }
+qs_ipc toggle
+qs_ipc openTab codex:usage
+qs_ipc cycleWaiting
+qs_ipc status
+```
 
 The panel, popovers, and control-center cards use fully opaque colors. Their
 palette follows the active theme in `themes.toml` and updates when that file is

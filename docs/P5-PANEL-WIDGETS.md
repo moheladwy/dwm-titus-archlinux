@@ -86,3 +86,10 @@ helper cannot consume an enabled optional widget; preserve the file and upgrade
 again, or turn both optional widgets off before downgrading.
 
 See [Calendar and weather](CALENDAR-WEATHER.md) for network behavior and validation.
+
+## Optional Agent Pulse (protocol 1.2)
+
+`agent-pulse` is a third optional widget record that follows the calendar and
+weather rules: off by default, written only while enabled (in a 1.2 file), and
+treated as disabled when absent. Show all widgets turns it on as well. See
+[Agent Pulse](AGENT-PULSE.md).

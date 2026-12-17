@@ -27,7 +27,9 @@ run_helper() {
 status=$(run_helper status)
 printf '%s\n' "$status" | grep -Fqx 'panel-settings-protocol	1	2'
 printf '%s\n' "$status" | grep -Fqx 'option	clock-seconds	disabled'
-test "$(printf '%s\n' "$status" | wc -l)" -eq 13
+test "$(printf '%s\n' "$status" | wc -l)" -eq 14
+# Agent Pulse is optional and starts off, like calendar and weather.
+printf '%s\n' "$status" | grep -Fqx 'widget	agent-pulse	disabled'
 printf '%s\n' "$status" | grep -Fqx \
 	'state	defaults	Using safe defaults; the first change creates persistent state'
 for widget in workspaces volume bluetooth network power keyboard-layout notifications; do
@@ -137,9 +139,10 @@ printf '%s\n' "$kbd_off" | grep -Fqx \
 	'state	available	Persistent panel visibility is active for every monitor'
 # Reset turns it back on and keeps the seconds option.
 run_helper reset >/dev/null
-# Continue the old-format compatibility case with the two new optional widgets off.
+# Continue the old-format compatibility case with the new optional widgets off.
 run_helper set calendar disabled >/dev/null
 run_helper set weather disabled >/dev/null
+run_helper set agent-pulse disabled >/dev/null
 if grep -Fq 'keyboard-layout' "$state_file"; then
 	printf 'An enabled keyboard-layout was written to the file\n' >&2
 	exit 1
@@ -176,11 +179,22 @@ run_helper set notifications disabled | grep -Fqx 'result	set	notifications	disa
 grep -Fqx 'panel-settings-protocol	1	0' "$state_file"
 grep -Fqx 'notifications	disabled' "$state_file"
 run_helper status | grep -Fqx 'widget	notifications	disabled'
+# Agent Pulse is written only while on, with the 1.2 header.
+run_helper set agent-pulse enabled | grep -Fqx 'result	set	agent-pulse	enabled'
+grep -Fqx 'panel-settings-protocol	1	2' "$state_file"
+grep -Fqx 'agent-pulse	enabled' "$state_file"
+run_helper status | grep -Fqx 'widget	agent-pulse	enabled'
+run_helper set agent-pulse disabled >/dev/null
+if grep -Fq 'agent-pulse' "$state_file"; then
+	printf 'A disabled agent-pulse widget was written to the file\n' >&2
+	exit 1
+fi
 # Every optional line at once is still a complete file.
 run_helper set keyboard-layout disabled >/dev/null
 run_helper set calendar enabled >/dev/null
 run_helper set weather enabled >/dev/null
-test "$(wc -l <"$state_file")" -eq 11
+run_helper set agent-pulse enabled >/dev/null
+test "$(wc -l <"$state_file")" -eq 12
 all_optional=$(run_helper status)
 printf '%s\n' "$all_optional" | grep -Fqx \
 	'state	available	Persistent panel visibility is active for every monitor'
@@ -188,8 +202,11 @@ printf '%s\n' "$all_optional" | grep -Fqx 'widget	notifications	disabled'
 printf '%s\n' "$all_optional" | grep -Fqx 'widget	keyboard-layout	disabled'
 run_helper reset >/dev/null
 run_helper status | grep -Fqx 'widget	notifications	enabled'
+# "Show all widgets" turns the optional Agent Pulse on as well.
+run_helper status | grep -Fqx 'widget	agent-pulse	enabled'
 run_helper set calendar disabled >/dev/null
 run_helper set weather disabled >/dev/null
+run_helper set agent-pulse disabled >/dev/null
 if grep -Fq 'notifications' "$state_file"; then
 	printf 'An enabled notifications widget was written to the file\n' >&2
 	exit 1
@@ -522,6 +539,8 @@ grep -Fq 'onToggled: root.panelSettingsModel.toggleWidget(panelWidgetRow.modelDa
 
 printf 'Quickshell panel settings persistence: PASS\n'
 grep -Fq '"Keyboard layout": "keyboard-layout"' "$control_model"
-grep -Fq 'model: ["Volume", "Bluetooth", "Network", "Power", "Keyboard layout", "Notifications", "Workspaces", "Calendar", "Weather"]' "$control_window"
+grep -Fq 'model: ["Volume", "Bluetooth", "Network", "Power", "Keyboard layout", "Notifications", "Workspaces", "Calendar", "Weather", "Agent Pulse"]' "$control_window"
+grep -Fq '"Agent Pulse": "agent-pulse"' "$control_model"
+grep -Fq '{ "id": "agent-pulse", "label": "Agent Pulse" }' "$model"
 grep -Fq '{ "id": "keyboard-layout", "label": "Keyboard layout" }' "$model"
 grep -Fq 'onSettingsSectionRequested: (panel, section) => root.runCommandMenuAction("settings", "select", section, panel.screen)' "$shell"

@@ -21,7 +21,8 @@ Scope {
         "Keyboard layout": "keyboard-layout",
         "Notifications": "notifications",
         "Calendar": "calendar",
-        "Weather": "weather"
+        "Weather": "weather",
+        "Agent Pulse": "agent-pulse"
     })
     readonly property bool showVolumeWidget: root.panelSettingsModel
         ? root.panelSettingsModel.widgetEnabled("volume") : true

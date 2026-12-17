@@ -5,6 +5,7 @@ import Quickshell
 import Quickshell.Io
 import Quickshell.Services.SystemTray
 import qs.accessibility
+import qs.agentpulse
 import qs.appearance
 import qs.clipboard
 import qs.controlcenter
@@ -42,6 +43,7 @@ ShellRoot {
         calendarModel.close();
         weatherModel.close();
         notificationModel.closePanel();
+        agentPulseModel.close();
     }
 
     function selectPanelPopup(panel, popupId) {
@@ -63,6 +65,7 @@ ShellRoot {
         if (popupId !== "power") powerMenuModel.close("panel");
         if (popupId !== "updatecenter") updateCenterModel.close();
         if (popupId !== "notifications") notificationModel.closePanel();
+        if (popupId.indexOf("agentpulse") !== 0) agentPulseModel.close();
         root.selectedPanelWindow = panel;
     }
 
@@ -79,6 +82,10 @@ ShellRoot {
         } else if (popupId === "notifications") {
             if (!samePanel) notificationModel.closePanel();
             notificationModel.togglePanel();
+        } else if (popupId.indexOf("agentpulse:") === 0) {
+            const provider = popupId.slice("agentpulse:".length);
+            if (!samePanel) agentPulseModel.close();
+            agentPulseModel.toggle(provider);
         }
         else if (popupId === "updatecenter") {
             root.updateCenterAnchorX = panel.updateCenterAnchorX();
@@ -91,6 +98,7 @@ ShellRoot {
         calendarModel.close();
         weatherModel.close();
         notificationModel.closePanel();
+        agentPulseModel.close();
         networkModel.close();
         bluetoothModel.close();
         controlCenterModel.close();
@@ -294,6 +302,7 @@ ShellRoot {
             if (!widgetEnabled("calendar")) calendarModel.close();
             if (!widgetEnabled("weather")) weatherModel.close();
             if (!widgetEnabled("notifications")) notificationModel.closePanel();
+            if (!widgetEnabled("agent-pulse")) agentPulseModel.close();
         }
     }
 
@@ -373,6 +382,19 @@ ShellRoot {
                 bluetoothModel.refresh();
                 controlsModel.refresh();
             }
+        }
+    }
+
+    AgentPulseModel {
+        id: agentPulseModel
+        widgetEnabled: panelSettingsModel.widgetEnabled("agent-pulse")
+        onUpdateCenterRequested: updateCenterModel.open()
+        onVisibleChanged: if (visible) {
+            calendarModel.close();
+            weatherModel.close();
+            notificationModel.closePanel();
+            updateCenterModel.close();
+            clipboardModel.close();
         }
     }
 
@@ -1345,6 +1367,7 @@ ShellRoot {
             powerMenuModel: powerMenuModel
             updateCenterModel: updateCenterModel
             notificationModel: notificationModel
+            agentPulseModel: agentPulseModel
             primaryPanel: modelData === Quickshell.screens[0]
             onPopupRequested: (panel, popupId) => root.requestPanelPopup(panel, popupId)
             onSettingsSectionRequested: (panel, section) => root.runCommandMenuAction("settings", "select", section, panel.screen)
@@ -1371,6 +1394,16 @@ ShellRoot {
     NotificationCenterPopup {
         notificationModel: notificationModel
         panelWindow: root.activePanelWindow
+    }
+
+    AgentPulseWindow {
+        pulse: agentPulseModel
+        panelWindow: root.activePanelWindow
+    }
+
+    AgentPulseCards {
+        pulse: agentPulseModel
+        panelWindow: root.defaultPanelWindow
     }
 
     ControlsWindow {

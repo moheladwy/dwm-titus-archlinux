@@ -14,12 +14,12 @@ runtime_base=${XDG_RUNTIME_DIR:-/tmp/dwm-titus-$UID}
 lock_file=$runtime_base/dwm-panel-settings.lock
 readonly max_config_size=4096
 readonly max_restore_attempts=8
-# 1.2 adds optional calendar/weather widgets; 1.1 adds option lines.
+# 1.2 adds optional calendar/weather/agent-pulse widgets; 1.1 adds option lines.
 # 1.0 files (header plus five widget records) retain their existing choices.
 readonly protocol_header=$'panel-settings-protocol\t1\t2'
 readonly options_protocol_header=$'panel-settings-protocol\t1\t1'
 readonly legacy_protocol_header=$'panel-settings-protocol\t1\t0'
-readonly widget_ids='workspaces volume bluetooth network power keyboard-layout notifications calendar weather'
+readonly widget_ids='workspaces volume bluetooth network power keyboard-layout notifications calendar weather agent-pulse'
 # Files written before keyboard-layout existed list exactly these five widgets;
 # keyboard-layout is optional when reading and defaults to enabled. It is only
 # written while disabled, so a file with the default still loads in an older
@@ -53,6 +53,7 @@ set_defaults() {
 	done
 	widget_values[calendar]=disabled
 	widget_values[weather]=disabled
+	widget_values['agent-pulse']=disabled
 	for option in $option_ids; do
 		option_values[$option]=disabled
 	done
@@ -60,7 +61,7 @@ set_defaults() {
 
 valid_widget() {
 	case $1 in
-	workspaces | volume | bluetooth | network | power | keyboard-layout | notifications | calendar | weather) return 0 ;;
+	workspaces | volume | bluetooth | network | power | keyboard-layout | notifications | calendar | weather | agent-pulse) return 0 ;;
 	*) return 1 ;;
 	esac
 }
@@ -168,7 +169,7 @@ load_config() {
 			[[ -n ${seen_options[$option]+x} ]] || count=-1
 		done
 	fi
-	if [[ $first == true || $count -lt 5 || $count -gt 9 ]]; then
+	if [[ $first == true || $count -lt 5 || $count -gt 10 ]]; then
 		config_state=partial
 		config_detail='Incomplete panel settings were preserved; using defaults'
 		set_defaults
@@ -391,7 +392,7 @@ write_config() {
 	for option in $option_ids; do
 		[[ ${option_values[$option]} == disabled ]] || header=$options_protocol_header
 	done
-	for widget in calendar weather; do
+	for widget in calendar weather agent-pulse; do
 		[[ ${widget_values[$widget]} == disabled ]] || header=$protocol_header
 	done
 	{
@@ -403,7 +404,7 @@ write_config() {
 			[[ ${widget_values[$widget]} == enabled ]] ||
 				printf '%s\tdisabled\n' "$widget"
 		done
-		for widget in calendar weather; do
+		for widget in calendar weather agent-pulse; do
 			[[ ${widget_values[$widget]} == disabled ]] ||
 				printf '%s\tenabled\n' "$widget"
 		done
