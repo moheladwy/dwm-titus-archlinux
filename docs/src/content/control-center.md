@@ -105,8 +105,10 @@ panel and in the bell's log (`~/.local/state/agent-pulse/alerts.json`).
 
 Agent Pulse reads `~/.claude` and `~/.codex` and never changes them. Claude
 limits come from Anthropic's usage endpoint at most every 5 minutes, with
-the token Claude Code stores; Codex limits come from what Codex records in its
-session logs, so they update when you use Codex. Codex has no cost estimates,
+the token Claude Code stores; Codex limits come from the same account endpoint
+Codex's `/status` uses, every 2 minutes, with the token Codex stores (they are
+shared with ChatGPT). If that cannot be reached, the panel shows Codex's last
+local record and says so. Codex has no cost estimates,
 and its sessions show as working or waiting (Codex does not record approval
 prompts). Settings are in `~/.config/dwm-titus/agent-pulse.json`, for example
 `{"barWindow": "weekly", "codexTab": false}`; the keys are listed in

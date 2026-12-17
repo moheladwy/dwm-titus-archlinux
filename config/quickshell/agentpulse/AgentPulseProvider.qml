@@ -23,9 +23,9 @@ Scope {
         ? "https://chatgpt.com/codex/settings/usage" : "https://claude.ai/settings/usage"
     readonly property string statusUrl: status.url || (provider === "codex"
         ? "https://status.openai.com" : "https://status.claude.com")
-    // Codex records its limits locally; Claude's come from an endpoint
-    // that allows a few requests an hour.
-    readonly property bool localUsage: provider === "codex"
+    // Limits come from the account. Codex's fall back to its last local
+    // record when the account cannot be asked (then they can be stale).
+    readonly property bool localUsage: usage.source === "local"
 
     // ---------------------------------------------------------------- data
 
@@ -216,9 +216,10 @@ Scope {
         if (watchBackoff) { restartTimer.stop(); watchBackoff = false; }
     }
 
-    // Codex limits are a local read, so they can follow the sessions closely.
+    // Claude's endpoint allows a few requests an hour (usageIntervalSec,
+    // 300 at least); Codex's /status endpoint is asked every 2 minutes.
     Timer {
-        interval: root.localUsage ? 60000 : root.pulse.usageSec * 1000
+        interval: root.provider === "codex" ? 120000 : root.pulse.usageSec * 1000
         running: root.active; repeat: true; triggeredOnStart: true
         onTriggered: root.runUsage(false)
     }

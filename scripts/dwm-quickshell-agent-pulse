@@ -7,8 +7,9 @@ Providers: claude, codex. Commands (each prints one JSON document, exit 0):
   sessions            live sessions with model, tokens, cost, context, activity
   watch [ms]          stream sessions (and jobs) as JSON lines when they change
   scan                token/cost stats (today, 7 days, projects, models) + history
-  usage [--force]     plan limits (Claude: OAuth usage endpoint, cached and
-                      rate-limit aware; Codex: the rate limits Codex records)
+  usage [--force]     plan limits from the account, cached and rate-limit
+                      aware (Claude: the OAuth usage endpoint; Codex: the
+                      endpoint behind /status, else Codex's last local record)
   status              the provider's public status page summary (cached)
   inventory           plugins, personal skills and MCP servers (read-only)
   jobs [days]         Claude background jobs (Codex: always empty)
@@ -1491,9 +1492,61 @@ class Codex:
         paths = [(p, False) for p in self.rollouts(time.time() - STATS_DAYS * 86400)]
         build_scan(self, paths)
 
-    def cmd_usage(self, force: bool):
-        """Rate limits as Codex last recorded them: no network, no token use."""
-        now = time.time()
+    USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
+
+    @staticmethod
+    def credits_extra(credits):
+        if not isinstance(credits, dict) or not credits.get("has_credits"):
+            return None
+        try:
+            balance = float(credits.get("balance") or 0)
+        except (TypeError, ValueError):
+            balance = 0.0
+        return {"used": 0, "currency": "credits", "limit": None, "balance": balance, "pct": None,
+                "unlimited": bool(credits.get("unlimited"))}
+
+    @staticmethod
+    def window(wid, label, used, window_sec, resets_at, severity=""):
+        group = "session" if 0 < window_sec <= 86400 else "weekly"
+        return {"id": wid or group, "label": label or ("Session" if group == "session" else "Weekly"),
+                "group": group, "pct": max(0.0, min(100.0, float(used or 0))), "resetsAt": float(resets_at or 0),
+                "windowSec": window_sec or WINDOW_SECONDS[group], "severity": severity, "active": False}
+
+    @classmethod
+    def normalise_usage(cls, raw: dict, now: float) -> dict:
+        """The account's live limits, as Codex's /status shows them."""
+        windows = []
+        rl = raw.get("rate_limit") or {}
+
+        def add(w, wid="", label=""):
+            if not isinstance(w, dict) or w.get("used_percent") is None:
+                return
+            sec = int(w.get("limit_window_seconds") or 0)
+            resets = float(w.get("reset_at") or 0)
+            if not resets and w.get("reset_after_seconds") is not None:
+                resets = now + float(w["reset_after_seconds"])
+            windows.append(cls.window(wid, label, w.get("used_percent"), sec, resets,
+                                      "critical" if rl.get("limit_reached") else ""))
+
+        add(rl.get("primary_window"))
+        add(rl.get("secondary_window"))
+        for extra_limit in raw.get("additional_rate_limits") or []:
+            if not isinstance(extra_limit, dict):
+                continue
+            name = clip(extra_limit.get("limit_name") or extra_limit.get("name") or "", 40)
+            inner = extra_limit.get("rate_limit") if isinstance(extra_limit.get("rate_limit"), dict) else extra_limit
+            for key in ("primary_window", "secondary_window"):
+                w = inner.get(key)
+                if isinstance(w, dict):
+                    sec = int(w.get("limit_window_seconds") or 0)
+                    kind = "Session" if 0 < sec <= 86400 else "Weekly"
+                    add(w, "model:" + (name or key) + ":" + kind.lower(), kind + (" \u00b7 " + name if name else ""))
+        plan = str(raw.get("plan_type") or "")
+        return {"windows": windows, "breakdown": [], "extra": cls.credits_extra(raw.get("credits")),
+                "plan": plan.capitalize() if plan else "", "limitReached": bool(rl.get("limit_reached"))}
+
+    def local_usage(self, now: float) -> dict:
+        """Rate limits as Codex last recorded them in its rollouts (no network)."""
         newest = None
         cache = ScanCache(self)
         try:
@@ -1506,40 +1559,96 @@ class Codex:
         finally:
             cache.close()
         windows = []
-        plan = ""
-        extra = None
         if newest:
-            plan = str(newest.get("plan_type") or "")
             for key in ("primary", "secondary"):
                 w = newest.get(key)
                 if not isinstance(w, dict):
                     continue
-                minutes = int(w.get("window_minutes") or 0)
-                group = "session" if 0 < minutes <= 24 * 60 else "weekly"
+                sec = int(w.get("window_minutes") or 0) * 60
                 resets = float(w.get("resets_at") or 0)
                 if not resets and w.get("resets_in_seconds") is not None:
                     resets = newest.get("ts", now) + float(w["resets_in_seconds"])
                 pct = float(w.get("used_percent") or 0)
                 if resets and resets < now:
-                    pct, resets = 0.0, 0.0  # the window has reset since Codex last ran
-                windows.append({"id": group, "label": "Session" if group == "session" else "Weekly", "group": group,
-                                "pct": pct, "resetsAt": resets, "windowSec": minutes * 60 or WINDOW_SECONDS[group],
-                                "severity": "", "active": False})
-            credits = newest.get("credits") or {}
-            if isinstance(credits, dict) and credits.get("has_credits"):
-                try:
-                    balance = float(credits.get("balance") or 0)
-                except (TypeError, ValueError):
-                    balance = 0.0
-                extra = {"used": 0, "currency": "credits", "limit": None, "balance": balance, "pct": None,
-                         "unlimited": bool(credits.get("unlimited"))}
-            if windows:
-                record_history(self.cache, newest.get("ts", now), windows)
-        plan = plan or self.plan_of()
-        out({"ok": bool(windows), "windows": windows, "breakdown": [], "extra": extra,
-             "plan": plan.capitalize() if plan else "", "updatedAt": newest.get("ts", 0) if newest else 0,
-             "stale": False, "error": "" if windows else "no rate limits recorded yet: use codex once",
-             "retryAt": 0, "source": "local", "now": now, "history": history_for(self.cache, now, windows)})
+                    pct, resets = 0.0, 0.0  # reset since Codex last ran; usage since then is unknown
+                windows.append(self.window("", "", pct, sec, resets))
+        plan = str((newest or {}).get("plan_type") or "")
+        return {"windows": windows, "breakdown": [], "extra": self.credits_extra((newest or {}).get("credits")),
+                "plan": plan.capitalize() if plan else "", "at": (newest or {}).get("ts", 0)}
+
+    def cmd_usage(self, force: bool):
+        """Live limits from the account (what /status in Codex shows), cached and
+        rate-limit aware; Codex's last local record when the account cannot be
+        asked. The token is never refreshed or rewritten: the codex CLI owns it."""
+        path = os.path.join(self.cache, "usage.json")
+        cached = read_json(path, {}) or {}
+        now = time.time()
+        min_age = 30 if force else 100
+        result = dict(cached.get("result") or {"windows": [], "breakdown": [], "extra": None, "plan": ""})
+        meta = {"updatedAt": cached.get("at", 0), "stale": False, "error": "", "retryAt": cached.get("retryAt", 0),
+                "source": "account"}
+
+        def finish(error=""):
+            nonlocal result
+            if error:
+                # Fall back to Codex's own last record, and say how old it is.
+                local = self.local_usage(now)
+                if local["windows"] and (not result.get("windows") or local["at"] > meta["updatedAt"]):
+                    result = {k: v for k, v in local.items() if k != "at"}
+                    meta["updatedAt"] = local["at"]
+                    meta["source"] = "local"
+            meta["error"] = error
+            meta["stale"] = bool(error)
+            windows = result.get("windows") or []
+            plan = result.get("plan") or self.plan_of().capitalize()
+            out({"ok": bool(windows), **result, **meta, "plan": plan, "now": now,
+                 "history": history_for(self.cache, now, windows)})
+
+        if now < cached.get("retryAt", 0):
+            return finish("rate limited")
+        if now - cached.get("at", 0) < min_age and result.get("windows"):
+            return finish()
+        auth = self.auth()
+        tokens = auth.get("tokens") or {}
+        token = tokens.get("access_token")
+        if not token:
+            return finish("not signed in to a ChatGPT account: run codex")
+        exp = float(self.jwt_claims(token).get("exp") or 0)
+        if exp and exp < now:
+            return finish("sign-in token expired: run codex once to refresh it")
+        headers = {"Authorization": "Bearer " + token, "Accept": "application/json", "User-Agent": "codex_cli_rs"}
+        if tokens.get("account_id"):
+            headers["ChatGPT-Account-Id"] = str(tokens["account_id"])
+        os.makedirs(self.cache, mode=0o700, exist_ok=True)
+        with open(os.path.join(self.cache, "usage.lock"), "w") as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            cached = read_json(path, {}) or {}
+            if now - cached.get("at", 0) < min_age and (cached.get("result") or {}).get("windows"):
+                result = cached["result"]
+                meta["updatedAt"] = cached["at"]
+                return finish()
+            try:
+                result = self.normalise_usage(http_json(self.USAGE_URL, headers), now)
+                write_json(path, {"at": now, "result": result, "retryAt": 0})
+                record_history(self.cache, now, result["windows"])
+                meta["updatedAt"] = now
+                meta["retryAt"] = 0
+                return finish()
+            except urllib.error.HTTPError as e:
+                if e.code == 429:
+                    try:
+                        wait = int(e.headers.get("Retry-After") or 300)
+                    except ValueError:
+                        wait = 300
+                    cached["retryAt"] = now + max(60, min(wait, 3600))
+                    write_json(path, cached)
+                    meta["retryAt"] = cached["retryAt"]
+                    return finish("rate limited")
+                if e.code in (401, 403):
+                    return finish("signed out: run codex to log in")
+                return finish(f"HTTP {e.code}")
+            except (OSError, ValueError) as e:
+                return finish("offline" if isinstance(e, urllib.error.URLError) else "bad response")
 
     def cmd_status(self):
         status_page(self.cache, "https://status.openai.com/api/v2/summary.json", "https://status.openai.com")

@@ -25,10 +25,11 @@ the port.
   with pace and a forecast), Stats (today, 7 and 30 days, projects, models),
   History (search and resume) and Setup (version, sign-in, sounds, plugins,
   skills and MCP servers). When a session finishes or needs you, a card and a
-  tone tell you. Codex limits are read from Codex's own session logs, and
-  Codex shows tokens, not cost estimates. Settings live in
-  `~/.config/dwm-titus/agent-pulse.json`; `quickshell ipc ... call agentpulse
-  toggle` opens the panel. Based on Claude Pulse by iammhador (MIT).
+  tone tell you. Codex limits are read from the account (the endpoint behind
+  Codex's `/status`), and Codex shows tokens, not cost estimates. Settings
+  live in `~/.config/dwm-titus/agent-pulse.json`; `quickshell ipc ... call
+  agentpulse toggle` opens the panel. Based on Claude Pulse by iammhador
+  (MIT).
 - Bar Widgets (Control Center) and Settings > Appearance > Panel widgets have a
   Notifications switch that shows or hides the notification bell. It is on by
   default; turning it off also closes the notification center if it is open.

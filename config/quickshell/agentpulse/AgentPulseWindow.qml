@@ -593,7 +593,7 @@ ClickAwayPopup {
                             textFormat: Text.PlainText
                             wrapMode: Text.Wrap
                             text: (root.p.usage.updatedAt
-                                    ? (root.p.localUsage ? "Recorded by Codex " : "Updated ") + Model.ago(root.p.usage.updatedAt, root.pulse.now)
+                                    ? (root.p.localUsage ? "Codex's last local record, " : "Updated ") + Model.ago(root.p.usage.updatedAt, root.pulse.now)
                                     : "Not updated yet")
                                 + (root.p.usage.stale && root.p.usage.error ? " \u00b7 " + root.p.usage.error : "")
                                 + (root.p.usage.retryAt > root.pulse.now ? " \u00b7 next try in " + Model.duration(root.p.usage.retryAt - root.pulse.now) : "")

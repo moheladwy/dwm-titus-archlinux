@@ -34,7 +34,7 @@ prints only when something changed, so there is no process launch per poll.
 |---|---|---|
 | Live sessions | `~/.claude/sessions/*.json` and the session transcript | `codex` processes in `/proc` and the rollout each one writes |
 | Status | registry `busy` / `waiting` (approval, question, plan) | `task_started` / `task_complete` in the rollout |
-| Limits | `api.anthropic.com/api/oauth/usage` (at most every 5 minutes, honours `Retry-After`) | `rate_limits` that Codex records in its rollouts (no network) |
+| Limits | `api.anthropic.com/api/oauth/usage` (at most every 5 minutes, honours `Retry-After`) | `chatgpt.com/backend-api/wham/usage`, the endpoint behind Codex's `/status` (every 2 minutes, honours `Retry-After`); the `rate_limits` Codex records in its rollouts when the account cannot be asked |
 | Stats, history | `~/.claude/projects/**/*.jsonl` | `~/.codex/sessions/**/rollout-*.jsonl`, names from `session_index.jsonl` |
 | Cost | API-equivalent estimate | not shown (tokens only) |
 | Health | `.credentials.json` expiry dates, `mcp-needs-auth-cache.json` | `auth.json` mode and token expiry claim |
@@ -51,7 +51,9 @@ usage readings for the forecast, rendered tones) and the shell writes
 
 Codex does not record approval prompts in its rollouts, so a Codex session is
 either working or waiting; "needs approval" alerts are Claude-only. Codex
-limits update when Codex runs; a window whose reset time has passed reads 0%.
+limits are shared with ChatGPT, so they are read from the account; the local
+record (used only when the account cannot be asked) misses ChatGPT use and
+anything since Codex last ran on this computer, and the panel marks it.
 
 Window jumping is X11: the helper walks the session's process ancestry and
 activates the first window that `xdotool search --pid` finds. Sessions in tmux
@@ -111,8 +113,8 @@ Super+Alt+J for the next waiting session).
   dwm panel, popups and `dwm-terminal` instead of Omarchy's.
 - Settings in a JSON file instead of Omarchy's `shell.json`.
 - The tones are rendered by the helper on first use instead of shipped WAVs.
-- Codex: limits from local records, no costs, no approval detection, no
-  background jobs or subagent breakdown.
+- Codex: limits from the account's `/status` endpoint, no costs, no approval
+  detection, no background jobs or subagent breakdown.
 
 ## Validation
 

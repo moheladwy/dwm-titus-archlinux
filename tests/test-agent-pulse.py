@@ -318,22 +318,74 @@ class AgentPulseTest(unittest.TestCase):
         self.assertEqual(live[0]["waitKind"], "idle")
         self.assertIsNone(live[0]["doing"])
 
-    def test_codex_usage_from_recorded_rate_limits(self):
+    LIVE = {"plan_type": "plus", "rate_limit": {"allowed": False, "limit_reached": True,
+            "primary_window": {"used_percent": 100, "limit_window_seconds": 18000, "reset_after_seconds": 3139},
+            "secondary_window": {"used_percent": 31, "limit_window_seconds": 604800, "reset_at": 1798115438}},
+            "credits": {"has_credits": False}}
+
+    def test_codex_usage_comes_from_the_account(self):
         self.codex_fixture()
+        calls = []
+
+        def fake_http(url, headers=None, timeout=10):
+            calls.append((url, headers))
+            return self.LIVE
+        self.m.http_json = fake_http
         usage = self.capture(self.m.Codex().cmd_usage, False)
-        self.assertTrue(usage["ok"])
-        self.assertEqual(usage["source"], "local")
+        self.assertEqual(calls[0][0], "https://chatgpt.com/backend-api/wham/usage")
+        self.assertTrue(calls[0][1]["Authorization"].startswith("Bearer "))
+        self.assertEqual(usage["source"], "account")
+        self.assertFalse(usage["stale"])
         self.assertEqual(usage["plan"], "Plus")
         ids = {w["id"]: w for w in usage["windows"]}
-        self.assertEqual(ids["session"]["pct"], 49.0)
+        self.assertEqual(ids["session"]["pct"], 100.0)
         self.assertEqual(ids["session"]["windowSec"], 18000)
+        self.assertAlmostEqual(ids["session"]["resetsAt"], time.time() + 3139, delta=5)
+        self.assertEqual(ids["weekly"]["pct"], 31.0)
+        self.assertEqual(ids["weekly"]["resetsAt"], 1798115438)
+        self.assertNotIn("Bearer", json.dumps(usage))
+        # A second read within the cache age asks nothing.
+        self.capture(self.m.Codex().cmd_usage, False)
+        self.assertEqual(len(calls), 1)
+
+    def test_codex_usage_falls_back_to_the_local_record(self):
+        import urllib.error
+        self.codex_fixture()
+
+        def offline(*_a, **_k):
+            raise urllib.error.URLError("down")
+        self.m.http_json = offline
+        usage = self.capture(self.m.Codex().cmd_usage, False)
+        self.assertEqual(usage["source"], "local")
+        self.assertTrue(usage["stale"])
+        self.assertEqual(usage["error"], "offline")
+        ids = {w["id"]: w for w in usage["windows"]}
+        self.assertEqual(ids["session"]["pct"], 49.0)
         self.assertEqual(ids["weekly"]["pct"], 8.0)
-        self.assertEqual(ids["weekly"]["windowSec"], 604800)
+
+    def test_codex_expired_token_is_not_used(self):
+        self.codex_fixture()
+        auth = self.home / ".codex" / "auth.json"
+        data = json.loads(auth.read_text())
+        data["tokens"]["access_token"] = jwt({"exp": int(time.time() - 60)})
+        auth.write_text(json.dumps(data))
+
+        def no_network(*_a, **_k):
+            raise AssertionError("an expired token was sent")
+        self.m.http_json = no_network
+        usage = self.capture(self.m.Codex().cmd_usage, False)
+        self.assertIn("expired", usage["error"])
+        self.assertEqual(usage["source"], "local")
 
     def test_codex_window_that_reset_reads_zero(self):
+        import urllib.error
         _, path = self.codex_fixture()
         text = path.read_text().replace(str(int(self.now + 7200)), str(int(self.now - 60)))
         path.write_text(text)
+
+        def offline(*_a, **_k):
+            raise urllib.error.URLError("down")
+        self.m.http_json = offline
         usage = self.capture(self.m.Codex().cmd_usage, False)
         session = [w for w in usage["windows"] if w["id"] == "session"][0]
         self.assertEqual(session["pct"], 0.0)
